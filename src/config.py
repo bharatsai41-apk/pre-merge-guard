@@ -1,4 +1,4 @@
-"""Central configuration, unified schema, and 36-parameter feature definitions."""
+"""Central configuration, unified schema, and 45-parameter feature definitions."""
 
 from __future__ import annotations
 

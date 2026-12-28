@@ -1,7 +1,7 @@
 /* ABH26-CLD-G17 — Interactive SaaS Dashboard Controller */
 
 const VIEW_META = {
-  overview: ["Overview & Live PR Feed", "36-parameter leak-free prediction · Calibrated LightGBM · Line-level crash localization"],
+  overview: ["Overview & Live PR Feed", "45-parameter leak-free prediction · Two-Stage Ensemble · Line-level crash localization"],
   repos: ["Connected Repositories", "Onboard GitHub repos, seed historical CI stats, and generate runner-tailored workflow gates"],
   simulator: ["Interactive PR Diff Simulator", "Parse unified git diff hunks in <5 ms and pinpoint suspected crash lines"],
   policy: ["Policy, Keys & Gold 500 Benchmarks", "Tune utility-optimal thresholds, rotate API keys, and audit model evaluation"],

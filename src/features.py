@@ -1,4 +1,4 @@
-"""36-Parameter Strictly Leak-Free Feature Engine (<15 ms per PR).
+"""45-Parameter Strictly Leak-Free Feature Engine (<15 ms per PR).
 
 Every rolling calculation enforces ``history_timestamp < current_build_timestamp``
 strictly (same-timestamp builds are batched and committed only after featurization).

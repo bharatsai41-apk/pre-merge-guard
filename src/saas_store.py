@@ -466,6 +466,23 @@ class SaaSStore:
             ).fetchone()
         return self._repo_row_to_dict(row) if row else None
 
+    def find_connected_repo_by_slug(self, repo_slug: str) -> dict[str, Any] | None:
+        """Look up a connected repository by ``owner/repo`` (case-insensitive) for webhook routing."""
+        slug = repo_slug.strip().strip("/")
+        if not slug:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM connected_repos
+                WHERE lower(repo_slug) = lower(?)
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (slug,),
+            ).fetchone()
+        return self._repo_row_to_dict(row) if row else None
+
     def delete_connected_repo(self, tenant_id: str, repo_id: str) -> dict[str, Any] | None:
         """Delete a connected repository (strictly scoped to ``tenant_id``) and clear its cached state."""
         with self._conn() as conn:

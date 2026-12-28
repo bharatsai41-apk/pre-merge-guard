@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +41,13 @@ from src.config import (
 )
 from src.dataset_fetcher import GitHubVerificationError, fetch_github_repo_runs, verify_github_repo
 from src.features import LeakFreeFeatureState, compute_single_pr_features
+from src.github_webhook import (
+    dispatch_ci_workflow,
+    fetch_pr_files_from_github,
+    format_pr_status_description,
+    post_github_commit_status,
+    verify_webhook_signature,
+)
 from src.localizer import localize_crash_hotspots
 from src.recommender import TestImpactRecommender
 from src.saas_store import DEMO_TENANT_ID, SaaSStore
@@ -208,55 +216,59 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
     cfg = runner_cmds.get(test_runner, runner_cmds["pytest"])
     return f"""name: Pre-Merge CI/CD Failure Gate ({repo_slug})
 
+# Zero-runner pre-build architecture:
+# Configure a GitHub pull_request webhook pointing to:
+#   POST <PREDICTOR_URL>/webhooks/github
+# PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
+# runner starts, posts a commit status check, and dispatches this workflow
+# with the chosen routing_tier and recommended_tests.
 on:
-  pull_request:
-    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      routing_tier:
+        description: "Pre-build routing tier (FAST_TRACK, STANDARD, FAIL_FAST)"
+        required: true
+        type: choice
+        options: [FAST_TRACK, STANDARD, FAIL_FAST]
+      recommended_tests:
+        description: "Space-separated TIA tests selected before runner startup"
+        required: false
+        default: ""
+        type: string
+      prediction_id:
+        description: "PreMerge Guard prediction ID for feedback loop"
+        required: true
+        type: string
+      pr_sha:
+        description: "Pull request head commit SHA to test"
+        required: false
+        default: ""
+        type: string
 
 jobs:
-  pre-merge-risk-gate:
+  execute-routed-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{{{ inputs.pr_sha || github.sha }}}}
 
 {cfg["setup"]}
 
-      - name: Score PR & Localize Crash Hotspots
-        id: predict
-        env:
-          PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || 'http://localhost:7860' }}}}
-          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
-        run: |
-          BASE="${{{{ github.event.pull_request.base.sha }}}}"
-          HEAD="${{{{ github.event.pull_request.head.sha }}}}"
-          DIFF=$(git diff -U3 "$BASE" "$HEAD" | head -c 60000 | jq -Rs .)
-          FILES=$(git diff --name-only "$BASE" "$HEAD" | jq -R -s -c 'split("\\n")[:-1]')
-          ADD=$(git diff --numstat "$BASE" "$HEAD" | awk '{{s+=$1}} END {{print s+0}}')
-          DEL=$(git diff --numstat "$BASE" "$HEAD" | awk '{{s+=$2}} END {{print s+0}}')
-          RESP=$(curl -sf -X POST "${{PREDICTOR_URL}}/predict" \\
-            -H "Content-Type: application/json" \\
-            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
-            -d "{{\\"repo_slug\\":\\"{repo_slug}\\",\\"branch\\":\\"${{{{ github.head_ref }}}}\\",\\"author\\":\\"${{{{ github.actor }}}}\\",\\"commit_sha\\":\\"$HEAD\\",\\"files_changed\\":$FILES,\\"lines_added\\":$ADD,\\"lines_deleted\\":$DEL,\\"diff\\":$DIFF}}")
-          echo "tier=$(echo "$RESP" | jq -r '.routing_tier')" >> "$GITHUB_OUTPUT"
-          echo "tests=$(echo "$RESP" | jq -r '.recommended_tests | join(" ")')" >> "$GITHUB_OUTPUT"
-          echo "prediction_id=$(echo "$RESP" | jq -r '.prediction_id')" >> "$GITHUB_OUTPUT"
-          echo "$RESP" | jq '.suspected_hotspots'
-
       - name: FAST_TRACK targeted verification ({test_runner})
-        if: steps.predict.outputs.tier == 'FAST_TRACK'
+        if: inputs.routing_tier == 'FAST_TRACK'
         run: |
-          TESTS="${{{{ steps.predict.outputs.tests }}}}"
+          TESTS="${{{{ inputs.recommended_tests }}}}"
           {cfg["fast"]}
 
       - name: FAIL_FAST high-risk execution ({test_runner})
-        if: steps.predict.outputs.tier == 'FAIL_FAST'
+        if: inputs.routing_tier == 'FAIL_FAST'
         run: |
-          TESTS="${{{{ steps.predict.outputs.tests }}}}"
+          TESTS="${{{{ inputs.recommended_tests }}}}"
           {cfg["fail_fast"]}
 
       - name: STANDARD full test suite ({test_runner})
-        if: steps.predict.outputs.tier == 'STANDARD'
+        if: inputs.routing_tier == 'STANDARD'
         run: |
           {cfg["full"]}
 
@@ -271,7 +283,7 @@ jobs:
           curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
             -H "Content-Type: application/json" \\
             -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
-            -d "{{\\"prediction_id\\":\\"${{{{ steps.predict.outputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\"}}" || true
+            -d "{{\\"prediction_id\\":\\"${{{{ inputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\"}}" || true
 """
 
 
@@ -508,8 +520,8 @@ def get_repo_workflow(tenant_id: str, repo_id: str) -> dict[str, Any]:
     }
 
 
-@app.post("/predict")
-def predict_pre_merge(payload: PredictRequest, tenant_id: str = Depends(_require_tenant)) -> dict[str, Any]:
+def _run_prediction(payload: PredictRequest, tenant_id: str) -> dict[str, Any]:
+    """Core <30 ms prediction pipeline shared by ``POST /predict`` and ``POST /webhooks/github``."""
     t0 = time.perf_counter()
     if runtime.booster is None:
         raise HTTPException(status_code=503, detail="Model artifact not loaded. Run training pipeline first.")
@@ -619,6 +631,128 @@ def predict_pre_merge(payload: PredictRequest, tenant_id: str = Depends(_require
         "estimated_minutes_saved": round(est_saved, 2),
         "latency_ms": latency_ms,
         "features_computed_count": len(ALL_FEATURES),
+    }
+
+
+@app.post("/predict")
+def predict_pre_merge(payload: PredictRequest, tenant_id: str = Depends(_require_tenant)) -> dict[str, Any]:
+    return _run_prediction(payload, tenant_id=tenant_id)
+
+
+@app.post("/webhooks/github")
+async def github_pre_build_webhook(
+    request: Request,
+    x_github_event: str | None = Header(default=None, alias="X-GitHub-Event"),
+    x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
+) -> dict[str, Any]:
+    """Zero-runner pre-build gate triggered directly by GitHub ``pull_request`` webhooks.
+
+    Scores the PR using GitHub REST API file diffs BEFORE any Actions runner starts,
+    posts a ``premerge-guard/risk-gate`` commit status, and dispatches the downstream
+    CI workflow only after prediction completes.
+    """
+    raw_body = await request.body()
+    if not verify_webhook_signature(raw_body, x_hub_signature_256):
+        raise HTTPException(status_code=401, detail="Invalid X-Hub-Signature-256 webhook signature")
+
+    event = (x_github_event or "").strip().lower()
+    if event == "ping":
+        return {"status": "pong", "mode": "pre_build_webhook"}
+
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload") from exc
+
+    if event != "pull_request":
+        return {"status": "ignored", "reason": f"unsupported_event:{event or 'none'}"}
+
+    action = str(body.get("action") or "").lower()
+    if action not in {"opened", "synchronize", "reopened"}:
+        return {"status": "ignored", "reason": f"unsupported_action:{action or 'none'}"}
+
+    repo_info = body.get("repository") or {}
+    pr_info = body.get("pull_request") or {}
+    repo_slug = str(repo_info.get("full_name") or "").strip().strip("/")
+    pr_number = int(pr_info.get("number") or body.get("number") or 0)
+    head_info = pr_info.get("head") or {}
+    head_sha = str(head_info.get("sha") or "")
+    head_ref = str(head_info.get("ref") or "main")
+    author = str((pr_info.get("user") or {}).get("login") or "unknown")
+    default_branch = str(repo_info.get("default_branch") or "main")
+
+    if not repo_slug or pr_number <= 0:
+        raise HTTPException(status_code=400, detail="Missing repository.full_name or pull_request.number")
+
+    connected = runtime.store.find_connected_repo_by_slug(repo_slug)
+    if connected is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error_code": "REPO_NOT_CONNECTED",
+                "message": f"Repository '{repo_slug}' is not registered in any PreMerge Guard workspace.",
+            },
+        )
+    tenant_id = str(connected["tenant_id"])
+
+    try:
+        pr_diff = fetch_pr_files_from_github(repo_slug=repo_slug, pr_number=pr_number)
+    except Exception as exc:
+        logger.warning("Could not fetch PR #%d files for %s: %s", pr_number, repo_slug, exc)
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error_code": "GITHUB_DIFF_FETCH_FAILED",
+                "message": f"Failed to fetch PR #{pr_number} diffs from GitHub API before build startup.",
+            },
+        )
+
+    pred_payload = PredictRequest(
+        repo=repo_slug,
+        repo_slug=repo_slug,
+        branch=head_ref,
+        author=author,
+        commit_sha=head_sha or f"pr-{pr_number}",
+        files_changed=pr_diff["files_changed"] or ["README.md"],
+        lines_added=int(pr_diff["lines_added"]),
+        lines_deleted=int(pr_diff["lines_deleted"]),
+        diff=pr_diff["diff"],
+    )
+    prediction = _run_prediction(pred_payload, tenant_id=tenant_id)
+
+    tier = str(prediction["routing_tier"])
+    status_state = "success" if tier == "FAST_TRACK" else "pending"
+    status_res = post_github_commit_status(
+        repo_slug=repo_slug,
+        sha=head_sha,
+        state=status_state,
+        description=format_pr_status_description(prediction),
+    )
+
+    skip_fast_track = os.getenv("PREMERGE_SKIP_FAST_TRACK_DISPATCH", "0") == "1"
+    if tier == "FAST_TRACK" and skip_fast_track:
+        dispatch_res: dict[str, Any] = {"dispatched": False, "reason": "skipped_fast_track_zero_runner"}
+    else:
+        dispatch_res = dispatch_ci_workflow(
+            repo_slug=repo_slug,
+            ref=default_branch,
+            inputs={
+                "routing_tier": tier,
+                "recommended_tests": " ".join(prediction["recommended_tests"]),
+                "prediction_id": str(prediction["prediction_id"]),
+                "pr_sha": head_sha,
+            },
+        )
+
+    return {
+        "status": "scored_pre_build",
+        "mode": "pre_build_webhook",
+        "runner_started_for_analysis": False,
+        "repo_slug": repo_slug,
+        "pr_number": pr_number,
+        "prediction": prediction,
+        "commit_status": status_res,
+        "workflow_dispatch": dispatch_res,
     }
 
 
