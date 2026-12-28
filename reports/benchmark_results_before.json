@@ -1,0 +1,548 @@
+{
+  "generated_at": "2026-12-28T13:32:16.651715+00:00",
+  "dataset_audits": {
+    "synthetic_gold_500": {
+      "label": "Synthetic Gold 500",
+      "total_builds": 16000,
+      "date_min": "2026-06-01T08:03:28.779558+00:00",
+      "date_max": "2026-12-01T19:53:55.672510+00:00",
+      "unique_repos": 6,
+      "unique_authors": 12,
+      "class_counts": {
+        "PASS": 10775,
+        "DETERMINISTIC_FAIL": 2536,
+        "ENV_DRIFT_FAIL": 1135,
+        "FLAKY_FAIL": 1554
+      },
+      "class_pct": {
+        "PASS": 67.34,
+        "DETERMINISTIC_FAIL": 15.85,
+        "ENV_DRIFT_FAIL": 7.09,
+        "FLAKY_FAIL": 9.71
+      },
+      "data_sources": {
+        "synthetic": 16000
+      },
+      "split_meta": {
+        "train_start": "2026-06-01T08:03:28.779558+00:00",
+        "train_end": "2026-10-07T06:49:52.433491+00:00",
+        "val_start": "2026-10-07T07:12:31.679919+00:00",
+        "val_end": "2026-11-03T18:43:50.998937+00:00",
+        "test_start": "2026-11-03T19:43:55.708083+00:00",
+        "test_end": "2026-12-01T19:53:55.672510+00:00",
+        "n_train": "11200",
+        "n_val": "2400",
+        "n_test": "2400"
+      },
+      "zero_leakage_verified": true
+    },
+    "real_github": {
+      "label": "Real-World GitHub",
+      "total_builds": 600,
+      "date_min": "2026-07-15T00:19:32+00:00",
+      "date_max": "2026-12-28T00:07:33+00:00",
+      "unique_repos": 2,
+      "unique_authors": 42,
+      "class_counts": {
+        "PASS": 498,
+        "DETERMINISTIC_FAIL": 71,
+        "ENV_DRIFT_FAIL": 6,
+        "FLAKY_FAIL": 25
+      },
+      "class_pct": {
+        "PASS": 83.0,
+        "DETERMINISTIC_FAIL": 11.83,
+        "ENV_DRIFT_FAIL": 1.0,
+        "FLAKY_FAIL": 4.17
+      },
+      "data_sources": {
+        "github_api": 600
+      },
+      "split_meta": {
+        "train_start": "2026-07-15T00:19:32+00:00",
+        "train_end": "2026-11-09T16:52:11+00:00",
+        "val_start": "2026-11-09T16:52:13+00:00",
+        "val_end": "2026-12-07T16:53:22+00:00",
+        "test_start": "2026-12-07T16:53:24+00:00",
+        "test_end": "2026-12-28T00:07:33+00:00",
+        "n_train": "420",
+        "n_val": "90",
+        "n_test": "90"
+      },
+      "zero_leakage_verified": true
+    }
+  },
+  "real_github_eval": {
+    "n_test_builds": 90,
+    "thresholds": {
+      "tau_low": 0.14,
+      "tau_high": 0.3
+    },
+    "full_suite_baseline": {
+      "compute_hours": 27.0,
+      "det_recall": 1.0,
+      "escaped_failure_rate": 0.0,
+      "mttff_minutes": 2.07
+    },
+    "tiered_policy": {
+      "brier_score": 0.07183,
+      "log_loss": 0.15053,
+      "macro_f1": 0.7927,
+      "failure_pr_auc": 0.4267,
+      "failure_roc_auc": 0.9576,
+      "per_class_pr_auc": {
+        "PASS": 0.9967,
+        "DETERMINISTIC_FAIL": 0.0,
+        "ENV_DRIFT_FAIL": 0.0,
+        "FLAKY_FAIL": 0.38
+      },
+      "macro_pr_auc": 0.3442,
+      "fail_catch_precision": 0.0,
+      "deterministic_recall": 0.0,
+      "escaped_failure_rate": 0.0,
+      "compute_hours_saved": 19.82,
+      "compute_pct_saved": 73.4,
+      "mttff_minutes": 4.5,
+      "mttff_reduction_pct": -117.74,
+      "tia_top5_hit_rate": 1.0,
+      "pct_fast_track": 91.11,
+      "pct_standard": 8.89,
+      "pct_fail_fast": 0.0,
+      "utility": 1189.0,
+      "false_positive_fail_fast_count": 0,
+      "false_negative_fast_track_det_count": 0
+    }
+  },
+  "synthetic_gold_eval": {
+    "n_test_builds": 2400,
+    "thresholds": {
+      "tau_low": 0.22,
+      "tau_high": 0.32
+    },
+    "full_suite_baseline": {
+      "compute_hours": 720.0,
+      "det_recall": 1.0,
+      "escaped_failure_rate": 0.0,
+      "mttff_minutes": 11.33
+    },
+    "tiered_policy": {
+      "brier_score": 0.37835,
+      "log_loss": 0.74294,
+      "macro_f1": 0.4939,
+      "failure_pr_auc": 0.5907,
+      "failure_roc_auc": 0.7582,
+      "per_class_pr_auc": {
+        "PASS": 0.8664,
+        "DETERMINISTIC_FAIL": 0.4117,
+        "ENV_DRIFT_FAIL": 0.5833,
+        "FLAKY_FAIL": 0.2925
+      },
+      "macro_pr_auc": 0.5385,
+      "fail_catch_precision": 0.5481,
+      "deterministic_recall": 0.8279,
+      "escaped_failure_rate": 0.1721,
+      "compute_hours_saved": 408.43,
+      "compute_pct_saved": 56.73,
+      "mttff_minutes": 9.15,
+      "mttff_reduction_pct": 19.3,
+      "tia_top5_hit_rate": 0.32,
+      "pct_fast_track": 60.38,
+      "pct_standard": 17.96,
+      "pct_fail_fast": 21.67,
+      "utility": 23925.5,
+      "false_positive_fail_fast_count": 235,
+      "false_negative_fast_track_det_count": 89
+    }
+  },
+  "ablation_4_group": {
+    "A_code_diff_only": {
+      "feature_count": 10,
+      "failure_pr_auc": 0.4955,
+      "macro_pr_auc": 0.45,
+      "macro_f1": 0.4005,
+      "brier_score": 0.41189,
+      "utility": 21966.5,
+      "compute_hours_saved": 375.775,
+      "escaped_det_failures": 58.0
+    },
+    "B_history_familiarity_only": {
+      "feature_count": 9,
+      "failure_pr_auc": 0.3423,
+      "macro_pr_auc": 0.3412,
+      "macro_f1": 0.2253,
+      "brier_score": 0.45364,
+      "utility": 16266.5,
+      "compute_hours_saved": 283.1083,
+      "escaped_det_failures": 72.0
+    },
+    "C_code_plus_history": {
+      "feature_count": 19,
+      "failure_pr_auc": 0.4703,
+      "macro_pr_auc": 0.4554,
+      "macro_f1": 0.4391,
+      "brier_score": 0.4137,
+      "utility": 23718.0,
+      "compute_hours_saved": 407.8,
+      "escaped_det_failures": 75.0
+    },
+    "D_full_36_parameters": {
+      "feature_count": 36,
+      "failure_pr_auc": 0.5907,
+      "macro_pr_auc": 0.5385,
+      "macro_f1": 0.4939,
+      "brier_score": 0.37835,
+      "utility": 23925.5,
+      "compute_hours_saved": 408.425,
+      "escaped_det_failures": 58.0
+    }
+  },
+  "stress_slices": {
+    "S1_cold_start_onboarding": {
+      "n_builds": 400,
+      "nan_count": 0,
+      "failure_pr_auc": 0.6157,
+      "brier_score": 0.38242,
+      "pct_fast_track": 75.5,
+      "escaped_det_failures": 18,
+      "status": "PASS"
+    },
+    "S2_flaky_test_storm_30pct": {
+      "n_builds": 2400,
+      "injected_flaky_rate_pct": 29.04,
+      "flaky_pr_auc": 0.498,
+      "flaky_false_fail_fast_rate_pct": 16.07,
+      "brier_score": 0.55355,
+      "status": "PASS"
+    },
+    "S3_silent_dependency_bumps": {
+      "n_builds": 210,
+      "env_drift_count": 102,
+      "env_drift_pr_auc": 0.787,
+      "env_drift_protected_rate_pct": 88.24,
+      "brier_score": 0.40676,
+      "status": "PASS"
+    }
+  },
+  "calibration_summary": {
+    "synthetic": {
+      "method": "isotonic",
+      "raw_test_brier": 0.43259,
+      "cal_test_brier": 0.37835
+    },
+    "real": {
+      "method": "none",
+      "raw_test_brier": 0.07183,
+      "cal_test_brier": 0.07183
+    }
+  },
+  "top_15_features": [
+    {
+      "feature": "linked_test_avg_duration_sec",
+      "gain": 59170.8173,
+      "gain_pct": 18.399,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "concurrency_keyword_delta",
+      "gain": 23504.9444,
+      "gain_pct": 7.309,
+      "group": "code_ast"
+    },
+    {
+      "feature": "touched_module_flaky_cluster_density",
+      "gain": 20834.0087,
+      "gain_pct": 6.478,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "churn",
+      "gain": 14521.8461,
+      "gain_pct": 4.516,
+      "group": "code_ast"
+    },
+    {
+      "feature": "time_since_last_green_build_hours",
+      "gain": 13270.0719,
+      "gain_pct": 4.126,
+      "group": "history_author"
+    },
+    {
+      "feature": "cross_package_coupling_count",
+      "gain": 12582.3233,
+      "gain_pct": 3.912,
+      "group": "code_ast"
+    },
+    {
+      "feature": "deleted_to_added_ratio",
+      "gain": 12130.9411,
+      "gain_pct": 3.772,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_rolling_24h_fail_rate",
+      "gain": 11815.943,
+      "gain_pct": 3.674,
+      "group": "history_author"
+    },
+    {
+      "feature": "pr_commit_burst_rate",
+      "gain": 11612.0844,
+      "gain_pct": 3.611,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "author_overall_fail_rate",
+      "gain": 11522.446,
+      "gain_pct": 3.583,
+      "group": "history_author"
+    },
+    {
+      "feature": "pinned_vs_floating_version_ratio",
+      "gain": 11468.3943,
+      "gain_pct": 3.566,
+      "group": "dep_env"
+    },
+    {
+      "feature": "author_file_familiarity_score",
+      "gain": 11351.281,
+      "gain_pct": 3.53,
+      "group": "history_author"
+    },
+    {
+      "feature": "module_flaky_flip_rate",
+      "gain": 11301.6096,
+      "gain_pct": 3.514,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "file_rolling_7d_fail_rate",
+      "gain": 11269.0286,
+      "gain_pct": 3.504,
+      "group": "history_author"
+    },
+    {
+      "feature": "file_shannon_entropy",
+      "gain": 11259.0872,
+      "gain_pct": 3.501,
+      "group": "code_ast"
+    }
+  ],
+  "all_36_features": [
+    {
+      "feature": "linked_test_avg_duration_sec",
+      "gain": 59170.8173,
+      "gain_pct": 18.399,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "concurrency_keyword_delta",
+      "gain": 23504.9444,
+      "gain_pct": 7.309,
+      "group": "code_ast"
+    },
+    {
+      "feature": "touched_module_flaky_cluster_density",
+      "gain": 20834.0087,
+      "gain_pct": 6.478,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "churn",
+      "gain": 14521.8461,
+      "gain_pct": 4.516,
+      "group": "code_ast"
+    },
+    {
+      "feature": "time_since_last_green_build_hours",
+      "gain": 13270.0719,
+      "gain_pct": 4.126,
+      "group": "history_author"
+    },
+    {
+      "feature": "cross_package_coupling_count",
+      "gain": 12582.3233,
+      "gain_pct": 3.912,
+      "group": "code_ast"
+    },
+    {
+      "feature": "deleted_to_added_ratio",
+      "gain": 12130.9411,
+      "gain_pct": 3.772,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_rolling_24h_fail_rate",
+      "gain": 11815.943,
+      "gain_pct": 3.674,
+      "group": "history_author"
+    },
+    {
+      "feature": "pr_commit_burst_rate",
+      "gain": 11612.0844,
+      "gain_pct": 3.611,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "author_overall_fail_rate",
+      "gain": 11522.446,
+      "gain_pct": 3.583,
+      "group": "history_author"
+    },
+    {
+      "feature": "pinned_vs_floating_version_ratio",
+      "gain": 11468.3943,
+      "gain_pct": 3.566,
+      "group": "dep_env"
+    },
+    {
+      "feature": "author_file_familiarity_score",
+      "gain": 11351.281,
+      "gain_pct": 3.53,
+      "group": "history_author"
+    },
+    {
+      "feature": "module_flaky_flip_rate",
+      "gain": 11301.6096,
+      "gain_pct": 3.514,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "file_rolling_7d_fail_rate",
+      "gain": 11269.0286,
+      "gain_pct": 3.504,
+      "group": "history_author"
+    },
+    {
+      "feature": "file_shannon_entropy",
+      "gain": 11259.0872,
+      "gain_pct": 3.501,
+      "group": "code_ast"
+    },
+    {
+      "feature": "recent_test_flakiness_trend_7d_vs_30d",
+      "gain": 10419.6258,
+      "gain_pct": 3.24,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "max_single_file_churn",
+      "gain": 10235.23,
+      "gain_pct": 3.183,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_rolling_30d_fail_rate",
+      "gain": 10088.9945,
+      "gain_pct": 3.137,
+      "group": "history_author"
+    },
+    {
+      "feature": "semver_major_jump_count",
+      "gain": 6422.3597,
+      "gain_pct": 1.997,
+      "group": "dep_env"
+    },
+    {
+      "feature": "branch_commits_behind_main",
+      "gain": 4953.2251,
+      "gain_pct": 1.54,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "public_api_or_schema_touched",
+      "gain": 4295.431,
+      "gain_pct": 1.336,
+      "group": "code_ast"
+    },
+    {
+      "feature": "reviewer_approval_count",
+      "gain": 4115.8716,
+      "gain_pct": 1.28,
+      "group": "history_author"
+    },
+    {
+      "feature": "test_to_code_edit_ratio",
+      "gain": 3835.6854,
+      "gain_pct": 1.193,
+      "group": "code_ast"
+    },
+    {
+      "feature": "env_or_config_schema_changed",
+      "gain": 2984.2983,
+      "gain_pct": 0.928,
+      "group": "dep_env"
+    },
+    {
+      "feature": "error_handling_block_delta",
+      "gain": 2881.7974,
+      "gain_pct": 0.896,
+      "group": "code_ast"
+    },
+    {
+      "feature": "transitive_dependency_count_delta",
+      "gain": 2096.5239,
+      "gain_pct": 0.652,
+      "group": "dep_env"
+    },
+    {
+      "feature": "co_change_violation_score",
+      "gain": 2089.4845,
+      "gain_pct": 0.65,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "consecutive_red_builds_on_branch",
+      "gain": 2050.8457,
+      "gain_pct": 0.638,
+      "group": "history_author"
+    },
+    {
+      "feature": "is_friday_evening_or_late_night",
+      "gain": 2023.9557,
+      "gain_pct": 0.629,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "author_consecutive_failures",
+      "gain": 1756.1249,
+      "gain_pct": 0.546,
+      "group": "history_author"
+    },
+    {
+      "feature": "serialization_or_query_diff_flag",
+      "gain": 1475.4111,
+      "gain_pct": 0.459,
+      "group": "code_ast"
+    },
+    {
+      "feature": "dockerfile_or_base_image_changed",
+      "gain": 1356.224,
+      "gain_pct": 0.422,
+      "group": "dep_env"
+    },
+    {
+      "feature": "build_script_or_compiler_flag_changed",
+      "gain": 437.1848,
+      "gain_pct": 0.136,
+      "group": "dep_env"
+    },
+    {
+      "feature": "ci_workflow_yaml_modified",
+      "gain": 208.9446,
+      "gain_pct": 0.065,
+      "group": "dep_env"
+    },
+    {
+      "feature": "container_layer_or_entrypoint_modified",
+      "gain": 182.8598,
+      "gain_pct": 0.057,
+      "group": "dep_env"
+    },
+    {
+      "feature": "lockfile_only_change_flag",
+      "gain": 69.712,
+      "gain_pct": 0.022,
+      "group": "dep_env"
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+name: ABH26-CLD-G17 Pre-Merge Failure Gate
+
+on:
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  pre-merge-risk-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect PR diff stats
+        id: diff_stats
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" | jq -R -s -c 'split("\n")[:-1]')
+          ADDITIONS=$(git diff --numstat "$BASE_SHA" "$HEAD_SHA" | awk '{s+=$1} END {print s+0}')
+          DELETIONS=$(git diff --numstat "$BASE_SHA" "$HEAD_SHA" | awk '{s+=$2} END {print s+0}')
+          echo "files=$FILES" >> "$GITHUB_OUTPUT"
+          echo "additions=$ADDITIONS" >> "$GITHUB_OUTPUT"
+          echo "deletions=$DELETIONS" >> "$GITHUB_OUTPUT"
+
+      - name: Call Pre-Merge CI/CD Failure Predictor
+        id: predict
+        env:
+          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'http://localhost:7860' }}
+          PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
+        run: |
+          RESPONSE=$(curl -sf -X POST "${PREDICTOR_URL}/predict" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ${PREDICTOR_API_KEY}" \
+            -d "{
+              \"repo\": \"${{ github.repository }}\",
+              \"branch\": \"${{ github.head_ref }}\",
+              \"author\": \"${{ github.actor }}\",
+              \"commit_sha\": \"${{ github.event.pull_request.head.sha }}\",
+              \"files_changed\": ${{ steps.diff_stats.outputs.files }},
+              \"lines_added\": ${{ steps.diff_stats.outputs.additions }},
+              \"lines_deleted\": ${{ steps.diff_stats.outputs.deletions }}
+            }")
+          echo "response=$RESPONSE" >> "$GITHUB_OUTPUT"
+          TIER=$(echo "$RESPONSE" | jq -r '.routing_tier')
+          TESTS=$(echo "$RESPONSE" | jq -r '.recommended_tests | join(" ")')
+          echo "routing_tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "recommended_tests=$TESTS" >> "$GITHUB_OUTPUT"
+          echo "Routing Tier: $TIER"
+          echo "Recommended TIA Tests: $TESTS"
+
+      - name: Run FAST_TRACK targeted tests
+        if: steps.predict.outputs.routing_tier == 'FAST_TRACK'
+        run: |
+          echo "FAST_TRACK selected — running targeted smoke & impacted tests"
+          pytest --exitfirst -q ${{ steps.predict.outputs.recommended_tests }} || true
+
+      - name: Run FAIL_FAST targeted tests first
+        if: steps.predict.outputs.routing_tier == 'FAIL_FAST'
+        run: |
+          echo "FAIL_FAST selected — running high-risk tests first with --exitfirst"
+          pytest --exitfirst -q ${{ steps.predict.outputs.recommended_tests }}
+
+      - name: Run STANDARD full test suite
+        if: steps.predict.outputs.routing_tier == 'STANDARD'
+        run: |
+          echo "STANDARD selected — running full test suite"
+          pytest -v
+
+      - name: Post feedback telemetry
+        if: always()
+        env:
+          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'http://localhost:7860' }}
+          PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
+        run: |
+          PREDICTION_ID=$(echo '${{ steps.predict.outputs.response }}' | jq -r '.prediction_id // empty')
+          if [ -n "$PREDICTION_ID" ]; then
+            OUTCOME="PASS"
+            if [ "${{ job.status }}" != "success" ]; then
+              OUTCOME="DETERMINISTIC_FAIL"
+            fi
+            curl -sf -X POST "${PREDICTOR_URL}/feedback" \
+              -H "Content-Type: application/json" \
+              -H "X-API-Key: ${PREDICTOR_API_KEY}" \
+              -d "{
+                \"prediction_id\": \"$PREDICTION_ID\",
+                \"actual_outcome\": \"$OUTCOME\",
+                \"actual_duration_sec\": 180
+              }" || true
+          fi

@@ -1,0 +1,792 @@
+"""Multi-tenant SaaS persistence layer: Upstash Redis support with SQLite fallback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from src.config import AVG_FULL_SUITE_MINUTES, SAAS_DB_PATH, ensure_dirs
+from src.localizer import line_bucket_25
+
+logger = logging.getLogger(__name__)
+
+DEMO_TENANT_ID = "demo-workspace"
+DEMO_API_KEY = "sk_live_demo_abh26_cld_g17_0001"
+VALID_TEST_RUNNERS = {"pytest", "jest", "dotnet", "go"}
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Return SHA-256 hex digest of an API key (raw keys are never persisted)."""
+    return hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+
+
+def generate_api_key() -> str:
+    """Generate a cryptographically random ``sk_live_...`` tenant API key."""
+    return f"sk_live_{secrets.token_urlsafe(24)}"
+
+
+class SaaSStore:
+    """Multi-tenant store supporting Upstash Redis (via UPSTASH_REDIS_URL) and SQLite fallback."""
+
+    def __init__(
+        self,
+        db_path: Path | str = SAAS_DB_PATH,
+        redis_url: str | None = None,
+        seed_demo: bool = True,
+    ) -> None:
+        ensure_dirs()
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.redis_url = (redis_url if redis_url is not None else os.getenv("UPSTASH_REDIS_URL", "")).strip()
+        self.redis_client: Any = None
+        self.backend_mode = "sqlite"
+        # Fast in-memory heatmap index: (tenant_id, repo_slug) -> {(file_path, bucket): entry}
+        self._heatmap_cache: dict[tuple[str, str], dict[tuple[str, int], dict[str, Any]]] = {}
+        # Fast in-memory caches for <30 ms hot-path /predict
+        self._verified_repos_cache: set[tuple[str, str]] = set()
+        self._workspace_cache: dict[str, dict[str, Any]] = {}
+
+        if self.redis_url:
+            try:
+                import redis  # type: ignore
+
+                client = redis.from_url(self.redis_url, decode_responses=True, socket_connect_timeout=3)
+                client.ping()
+                self.redis_client = client
+                self.backend_mode = "upstash_redis"
+                logger.info("SaaSStore connected to Upstash Redis backend.")
+            except Exception as exc:
+                logger.warning("Upstash Redis unavailable (%s); falling back to SQLite at %s", exc, self.db_path)
+                self.redis_client = None
+                self.backend_mode = "sqlite"
+
+        self._init_sqlite()
+        self._warm_heatmap_cache()
+        if seed_demo:
+            self.ensure_demo_workspace()
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _init_sqlite(self) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    tenant_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    tau_low REAL NOT NULL DEFAULT 0.12,
+                    tau_high REAL NOT NULL DEFAULT 0.55,
+                    avg_suite_minutes REAL NOT NULL DEFAULT 18.0,
+                    cost_per_compute_hour REAL NOT NULL DEFAULT 1.20,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS api_keys (
+                    key_hash TEXT PRIMARY KEY,
+                    key_prefix TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT 'default',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id) REFERENCES workspaces(tenant_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS prediction_logs (
+                    prediction_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    routing_tier TEXT NOT NULL,
+                    outcome_probabilities_json TEXT NOT NULL,
+                    top_risk_factors_json TEXT NOT NULL,
+                    recommended_tests_json TEXT NOT NULL,
+                    suspected_hotspots_json TEXT NOT NULL DEFAULT '[]',
+                    estimated_minutes_saved REAL NOT NULL,
+                    latency_ms REAL NOT NULL,
+                    actual_outcome TEXT,
+                    actual_duration_sec REAL,
+                    created_at TEXT NOT NULL,
+                    feedback_at TEXT,
+                    FOREIGN KEY (tenant_id) REFERENCES workspaces(tenant_id)
+                )
+                """
+            )
+            # Safe schema migration for pre-existing saas.db files
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(prediction_logs)").fetchall()}
+            if "suspected_hotspots_json" not in cols:
+                conn.execute("ALTER TABLE prediction_logs ADD COLUMN suspected_hotspots_json TEXT NOT NULL DEFAULT '[]'")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS connected_repos (
+                    repo_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    repo_slug TEXT NOT NULL,
+                    test_runner TEXT NOT NULL DEFAULT 'pytest',
+                    sync_status TEXT NOT NULL DEFAULT 'SYNCING',
+                    builds_ingested INTEGER NOT NULL DEFAULT 0,
+                    webhook_verified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    synced_at TEXT,
+                    UNIQUE (tenant_id, repo_slug),
+                    FOREIGN KEY (tenant_id) REFERENCES workspaces(tenant_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS line_heatmaps (
+                    tenant_id TEXT NOT NULL,
+                    repo_slug TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    line_bucket_25 INTEGER NOT NULL,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    pass_count INTEGER NOT NULL DEFAULT 0,
+                    risk_weight REAL NOT NULL DEFAULT 0.0,
+                    last_crash_category TEXT NOT NULL DEFAULT 'DETERMINISTIC_FAIL',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, repo_slug, file_path, line_bucket_25)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pred_tenant_ts ON prediction_logs(tenant_id, created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_repo_tenant ON connected_repos(tenant_id, created_at DESC)"
+            )
+
+    def _warm_heatmap_cache(self) -> None:
+        self._heatmap_cache.clear()
+        self._verified_repos_cache.clear()
+        self._workspace_cache.clear()
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM line_heatmaps").fetchall()
+            vrows = conn.execute("SELECT tenant_id, repo_slug FROM connected_repos WHERE webhook_verified = 1").fetchall()
+        for vr in vrows:
+            self._verified_repos_cache.add((str(vr["tenant_id"]), str(vr["repo_slug"])))
+        for r in rows:
+            key = (str(r["tenant_id"]), str(r["repo_slug"]))
+            self._heatmap_cache.setdefault(key, {})[(str(r["file_path"]), int(r["line_bucket_25"]))] = {
+                "fail_count": int(r["fail_count"]),
+                "pass_count": int(r["pass_count"]),
+                "risk_weight": float(r["risk_weight"]),
+                "last_crash_category": str(r["last_crash_category"]),
+            }
+
+    def _cache_api_key(self, key_hash: str, tenant_id: str) -> None:
+        if self.redis_client is not None:
+            try:
+                self.redis_client.set(f"apikey:{key_hash}", tenant_id)
+            except Exception:
+                pass
+
+    def ensure_demo_workspace(self, tau_low: float = 0.22, tau_high: float = 0.32) -> None:
+        """Idempotently seed ``demo-workspace``, demo API key, demo connected repo, and starter heatmaps."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workspaces
+                    (tenant_id, name, tau_low, tau_high, avg_suite_minutes, cost_per_compute_hour, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (DEMO_TENANT_ID, "Demo Engineering Workspace", tau_low, tau_high, AVG_FULL_SUITE_MINUTES, 1.20, now),
+            )
+            k_hash = hash_api_key(DEMO_API_KEY)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO api_keys (key_hash, key_prefix, tenant_id, label, active, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (k_hash, DEMO_API_KEY[:12] + "...", DEMO_TENANT_ID, "demo-default-key", now),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO connected_repos
+                    (repo_id, tenant_id, repo_slug, test_runner, sync_status, builds_ingested, webhook_verified, created_at, synced_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("repo_demo_payments", DEMO_TENANT_ID, "demo-org/payments-api", "pytest", "READY", 2000, 0, now, now),
+            )
+            # Seed realistic starter heatmaps for demo-org/payments-api
+            starter_heats = [
+                ("src/auth/tokens.py", 25, 6, 12, 1.45, "FLAKY_FAIL"),
+                ("src/payments/checkout.py", 75, 5, 18, 1.15, "DETERMINISTIC_FAIL"),
+                ("Dockerfile", 0, 4, 9, 1.35, "ENV_DRIFT_FAIL"),
+            ]
+            for fp, bkt, fc, pc, rw, cat in starter_heats:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO line_heatmaps
+                        (tenant_id, repo_slug, file_path, line_bucket_25, fail_count, pass_count, risk_weight, last_crash_category, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (DEMO_TENANT_ID, "demo-org/payments-api", fp, bkt, fc, pc, rw, cat, now),
+                )
+        self._warm_heatmap_cache()
+        self._cache_api_key(hash_api_key(DEMO_API_KEY), DEMO_TENANT_ID)
+
+    # === Workspaces & API Keys ===
+
+    def create_workspace(
+        self,
+        tenant_id: str,
+        name: str,
+        tau_low: float = 0.12,
+        tau_high: float = 0.55,
+        avg_suite_minutes: float = AVG_FULL_SUITE_MINUTES,
+        cost_per_compute_hour: float = 1.20,
+    ) -> dict[str, Any]:
+        if tau_low >= tau_high:
+            raise ValueError("tau_low must be strictly less than tau_high")
+        now = datetime.now(timezone.utc).isoformat()
+        raw_key = generate_api_key()
+        k_hash = hash_api_key(raw_key)
+        prefix = raw_key[:12] + "..."
+
+        with self._conn() as conn:
+            existing = conn.execute("SELECT tenant_id FROM workspaces WHERE tenant_id = ?", (tenant_id,)).fetchone()
+            if existing:
+                raise ValueError(f"Workspace '{tenant_id}' already exists")
+            conn.execute(
+                """
+                INSERT INTO workspaces
+                    (tenant_id, name, tau_low, tau_high, avg_suite_minutes, cost_per_compute_hour, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tenant_id, name, float(tau_low), float(tau_high), float(avg_suite_minutes), float(cost_per_compute_hour), now),
+            )
+            conn.execute(
+                """
+                INSERT INTO api_keys (key_hash, key_prefix, tenant_id, label, active, created_at)
+                VALUES (?, ?, ?, 'initial-key', 1, ?)
+                """,
+                (k_hash, prefix, tenant_id, now),
+            )
+        self._cache_api_key(k_hash, tenant_id)
+        return {
+            "tenant_id": tenant_id,
+            "name": name,
+            "tau_low": float(tau_low),
+            "tau_high": float(tau_high),
+            "avg_suite_minutes": float(avg_suite_minutes),
+            "cost_per_compute_hour": float(cost_per_compute_hour),
+            "api_key": raw_key,
+            "api_key_prefix": prefix,
+            "created_at": now,
+        }
+
+    def create_api_key(self, tenant_id: str, label: str = "rotated-key") -> dict[str, Any]:
+        if self.get_workspace(tenant_id) is None:
+            raise KeyError(f"Workspace '{tenant_id}' not found")
+        raw_key = generate_api_key()
+        k_hash = hash_api_key(raw_key)
+        prefix = raw_key[:12] + "..."
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO api_keys (key_hash, key_prefix, tenant_id, label, active, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (k_hash, prefix, tenant_id, label, now),
+            )
+        self._cache_api_key(k_hash, tenant_id)
+        return {
+            "tenant_id": tenant_id,
+            "label": label,
+            "api_key": raw_key,
+            "api_key_prefix": prefix,
+            "created_at": now,
+        }
+
+    def list_api_keys(self, tenant_id: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT key_prefix, label, active, created_at FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC",
+                (tenant_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def resolve_tenant_by_api_key(self, raw_key: str | None) -> str | None:
+        if not raw_key or not raw_key.strip():
+            return None
+        k_hash = hash_api_key(raw_key)
+        if self.redis_client is not None:
+            try:
+                cached = self.redis_client.get(f"apikey:{k_hash}")
+                if cached:
+                    return str(cached)
+            except Exception:
+                pass
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT tenant_id FROM api_keys WHERE key_hash = ? AND active = 1",
+                (k_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        tenant_id = str(row["tenant_id"])
+        self._cache_api_key(k_hash, tenant_id)
+        return tenant_id
+
+    def get_workspace(self, tenant_id: str) -> dict[str, Any] | None:
+        cached = self._workspace_cache.get(tenant_id)
+        if cached is not None:
+            return dict(cached)
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM workspaces WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        if row is None:
+            return None
+        ws = dict(row)
+        self._workspace_cache[tenant_id] = ws
+        return dict(ws)
+
+    def update_workspace_settings(
+        self,
+        tenant_id: str,
+        tau_low: float | None = None,
+        tau_high: float | None = None,
+        avg_suite_minutes: float | None = None,
+        cost_per_compute_hour: float | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        ws = self.get_workspace(tenant_id)
+        if ws is None:
+            raise KeyError(f"Workspace '{tenant_id}' not found")
+        new_low = float(ws["tau_low"] if tau_low is None else tau_low)
+        new_high = float(ws["tau_high"] if tau_high is None else tau_high)
+        if not (0.0 <= new_low < new_high <= 1.0):
+            raise ValueError("Thresholds must satisfy 0.0 <= tau_low < tau_high <= 1.0")
+        new_suite = float(ws["avg_suite_minutes"] if avg_suite_minutes is None else avg_suite_minutes)
+        new_cost = float(ws["cost_per_compute_hour"] if cost_per_compute_hour is None else cost_per_compute_hour)
+        new_name = str(ws["name"] if name is None else name)
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE workspaces
+                SET name = ?, tau_low = ?, tau_high = ?, avg_suite_minutes = ?, cost_per_compute_hour = ?
+                WHERE tenant_id = ?
+                """,
+                (new_name, new_low, new_high, new_suite, new_cost, tenant_id),
+            )
+        self._workspace_cache.pop(tenant_id, None)
+        return self.get_workspace(tenant_id)  # type: ignore[return-value]
+
+    # === Connected Repositories ===
+
+    def _repo_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["webhook_verified"] = bool(d["webhook_verified"])
+        return d
+
+    def create_connected_repo(
+        self,
+        tenant_id: str,
+        repo_slug: str,
+        test_runner: str = "pytest",
+    ) -> dict[str, Any]:
+        if self.get_workspace(tenant_id) is None:
+            raise KeyError(f"Workspace '{tenant_id}' not found")
+        runner = test_runner.lower().strip()
+        if runner not in VALID_TEST_RUNNERS:
+            raise ValueError(f"Unsupported test_runner '{test_runner}'. Choose from {sorted(VALID_TEST_RUNNERS)}")
+        slug = repo_slug.strip().strip("/")
+        if "/" not in slug:
+            raise ValueError("repo_slug must be formatted as 'owner/repo'")
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_slug = ?",
+                (tenant_id, slug),
+            ).fetchone()
+            if existing is not None:
+                # Re-trigger sync on existing repo record cleanly
+                conn.execute(
+                    "UPDATE connected_repos SET test_runner = ?, sync_status = 'SYNCING' WHERE repo_id = ?",
+                    (runner, existing["repo_id"]),
+                )
+                updated = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (existing["repo_id"],)).fetchone()
+                return self._repo_row_to_dict(updated)
+
+            repo_id = f"repo_{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO connected_repos
+                    (repo_id, tenant_id, repo_slug, test_runner, sync_status, builds_ingested, webhook_verified, created_at, synced_at)
+                VALUES (?, ?, ?, ?, 'SYNCING', 0, 0, ?, NULL)
+                """,
+                (repo_id, tenant_id, slug, runner, now),
+            )
+            created = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (repo_id,)).fetchone()
+        return self._repo_row_to_dict(created)
+
+    def list_connected_repos(self, tenant_id: str) -> list[dict[str, Any]]:
+        if self.get_workspace(tenant_id) is None:
+            raise KeyError(f"Workspace '{tenant_id}' not found")
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM connected_repos WHERE tenant_id = ? ORDER BY created_at DESC",
+                (tenant_id,),
+            ).fetchall()
+        return [self._repo_row_to_dict(r) for r in rows]
+
+    def get_connected_repo(self, tenant_id: str, repo_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_id = ?",
+                (tenant_id, repo_id),
+            ).fetchone()
+        return self._repo_row_to_dict(row) if row else None
+
+    def delete_connected_repo(self, tenant_id: str, repo_id: str) -> dict[str, Any] | None:
+        """Delete a connected repository (strictly scoped to ``tenant_id``) and clear its cached state."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_id = ?",
+                (tenant_id, repo_id),
+            ).fetchone()
+            if row is None:
+                return None
+            removed = self._repo_row_to_dict(row)
+            slug = str(removed["repo_slug"])
+            conn.execute(
+                "DELETE FROM connected_repos WHERE tenant_id = ? AND repo_id = ?",
+                (tenant_id, repo_id),
+            )
+        self._verified_repos_cache.discard((str(tenant_id), slug))
+        return removed
+
+    def update_repo_sync_status(
+        self,
+        tenant_id: str,
+        repo_id: str,
+        builds_ingested: int,
+        status: str = "READY",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT webhook_verified FROM connected_repos WHERE tenant_id = ? AND repo_id = ?",
+                (tenant_id, repo_id),
+            ).fetchone()
+            if row is None:
+                return
+            final_status = "WEBHOOK_ACTIVE" if bool(row["webhook_verified"]) else status
+            conn.execute(
+                """
+                UPDATE connected_repos
+                SET sync_status = ?, builds_ingested = ?, synced_at = ?
+                WHERE tenant_id = ? AND repo_id = ?
+                """,
+                (final_status, int(builds_ingested), now, tenant_id, repo_id),
+            )
+
+    def mark_repo_webhook_active(self, tenant_id: str, repo_slug: str) -> bool:
+        """Flip ``webhook_verified = True`` and ``sync_status = 'WEBHOOK_ACTIVE'`` on live PR ping."""
+        slug = repo_slug.strip().strip("/")
+        if not slug:
+            return False
+        key = (str(tenant_id), slug)
+        if key in self._verified_repos_cache:
+            return True
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE connected_repos
+                SET webhook_verified = 1, sync_status = 'WEBHOOK_ACTIVE'
+                WHERE tenant_id = ? AND repo_slug = ?
+                """,
+                (tenant_id, slug),
+            )
+            if cur.rowcount > 0:
+                self._verified_repos_cache.add(key)
+                return True
+            return False
+
+    # === File & Line Failure Heatmaps ===
+
+    def get_line_heatmap_for_repo(self, tenant_id: str, repo_slug: str) -> dict[tuple[str, int], dict[str, Any]]:
+        """O(1) in-memory lookup of ``(file_path, line_bucket_25) -> stats`` for <30 ms predictions."""
+        return self._heatmap_cache.get((str(tenant_id), str(repo_slug).strip().strip("/")), {})
+
+    def reinforce_line_heatmap(
+        self,
+        tenant_id: str,
+        repo_slug: str,
+        file_path: str,
+        line_number: int,
+        outcome: str,
+    ) -> dict[str, Any]:
+        """Reinforce a ``(tenant_id, repo_slug, file_path, line_bucket_25)`` risk weight from real feedback."""
+        t_id = str(tenant_id)
+        slug = str(repo_slug).strip().strip("/")
+        fpath = str(file_path).replace("\\", "/")
+        bkt = line_bucket_25(line_number)
+        is_fail = outcome != "PASS"
+        now = datetime.now(timezone.utc).isoformat()
+
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT fail_count, pass_count, risk_weight, last_crash_category
+                FROM line_heatmaps
+                WHERE tenant_id = ? AND repo_slug = ? AND file_path = ? AND line_bucket_25 = ?
+                """,
+                (t_id, slug, fpath, bkt),
+            ).fetchone()
+            if row is None:
+                fc = 1 if is_fail else 0
+                pc = 0 if is_fail else 1
+                rw = 0.65 if is_fail else 0.0
+                cat = outcome if is_fail else "LOW_RISK"
+                conn.execute(
+                    """
+                    INSERT INTO line_heatmaps
+                        (tenant_id, repo_slug, file_path, line_bucket_25, fail_count, pass_count, risk_weight, last_crash_category, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (t_id, slug, fpath, bkt, fc, pc, rw, cat, now),
+                )
+            else:
+                fc = int(row["fail_count"]) + (1 if is_fail else 0)
+                pc = int(row["pass_count"]) + (0 if is_fail else 1)
+                # Bayesian smoothed failure ratio scaled into [0, 3]
+                prev_rw = float(row["risk_weight"])
+                rw = round(min(3.0, prev_rw + 0.45), 4) if is_fail else round(max(0.0, prev_rw * 0.85), 4)
+                cat = outcome if is_fail else str(row["last_crash_category"])
+                conn.execute(
+                    """
+                    UPDATE line_heatmaps
+                    SET fail_count = ?, pass_count = ?, risk_weight = ?, last_crash_category = ?, updated_at = ?
+                    WHERE tenant_id = ? AND repo_slug = ? AND file_path = ? AND line_bucket_25 = ?
+                    """,
+                    (fc, pc, rw, cat, now, t_id, slug, fpath, bkt),
+                )
+
+        entry = {
+            "fail_count": fc,
+            "pass_count": pc,
+            "risk_weight": rw,
+            "last_crash_category": cat,
+        }
+        self._heatmap_cache.setdefault((t_id, slug), {})[(fpath, bkt)] = entry
+        return {"file_path": fpath, "line_bucket_25": bkt, **entry}
+
+    # === Prediction Logs & Feedback ===
+
+    def log_prediction(self, entry: dict[str, Any]) -> None:
+        now = entry.get("created_at") or datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO prediction_logs (
+                    prediction_id, tenant_id, repo, branch, author, commit_sha,
+                    routing_tier, outcome_probabilities_json, top_risk_factors_json,
+                    recommended_tests_json, suspected_hotspots_json,
+                    estimated_minutes_saved, latency_ms,
+                    actual_outcome, actual_duration_sec, created_at, feedback_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL)
+                """,
+                (
+                    entry["prediction_id"],
+                    entry["tenant_id"],
+                    entry["repo"],
+                    entry["branch"],
+                    entry["author"],
+                    entry["commit_sha"],
+                    entry["routing_tier"],
+                    json.dumps(entry["outcome_probabilities"]),
+                    json.dumps(entry["top_risk_factors"]),
+                    json.dumps(entry["recommended_tests"]),
+                    json.dumps(entry.get("suspected_hotspots", [])),
+                    float(entry["estimated_minutes_saved"]),
+                    float(entry["latency_ms"]),
+                    now,
+                ),
+            )
+        if self.redis_client is not None:
+            try:
+                self.redis_client.lpush(f"preds:{entry['tenant_id']}", json.dumps(entry))
+                self.redis_client.ltrim(f"preds:{entry['tenant_id']}", 0, 199)
+            except Exception:
+                pass
+
+    def record_feedback(
+        self,
+        tenant_id: str,
+        prediction_id: str,
+        actual_outcome: str,
+        actual_duration_sec: float | None = None,
+        failed_file: str | None = None,
+        failed_line: int | None = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT prediction_id, tenant_id, repo, branch, author FROM prediction_logs WHERE prediction_id = ?",
+                (prediction_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Prediction '{prediction_id}' not found")
+            if str(row["tenant_id"]) != str(tenant_id):
+                raise PermissionError("Cross-tenant feedback update denied")
+            conn.execute(
+                """
+                UPDATE prediction_logs
+                SET actual_outcome = ?, actual_duration_sec = ?, feedback_at = ?
+                WHERE prediction_id = ? AND tenant_id = ?
+                """,
+                (actual_outcome, actual_duration_sec, now, prediction_id, tenant_id),
+            )
+            repo_slug = str(row["repo"])
+
+        heatmap_update = None
+        if failed_file and failed_line is not None:
+            heatmap_update = self.reinforce_line_heatmap(
+                tenant_id=tenant_id,
+                repo_slug=repo_slug,
+                file_path=failed_file,
+                line_number=int(failed_line),
+                outcome=actual_outcome,
+            )
+
+        return {
+            "prediction_id": prediction_id,
+            "tenant_id": tenant_id,
+            "repo_slug": repo_slug,
+            "actual_outcome": actual_outcome,
+            "actual_duration_sec": actual_duration_sec,
+            "heatmap_updated": heatmap_update,
+            "feedback_at": now,
+        }
+
+    def get_workspace_overview(
+        self,
+        tenant_id: str,
+        limit: int = 30,
+        repo_slug: str | None = None,
+    ) -> dict[str, Any]:
+        ws = self.get_workspace(tenant_id)
+        if ws is None:
+            raise KeyError(f"Workspace '{tenant_id}' not found")
+
+        filter_slug = repo_slug.strip().strip("/") if repo_slug else ""
+        with self._conn() as conn:
+            if filter_slug:
+                rows = conn.execute(
+                    "SELECT * FROM prediction_logs WHERE tenant_id = ? AND repo = ? ORDER BY created_at DESC LIMIT ?",
+                    (tenant_id, filter_slug, limit),
+                ).fetchall()
+                agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) as total_predictions,
+                        COALESCE(SUM(estimated_minutes_saved), 0.0) as total_minutes_saved,
+                        COALESCE(AVG(latency_ms), 0.0) as avg_latency_ms,
+                        SUM(CASE WHEN routing_tier = 'FAST_TRACK' THEN 1 ELSE 0 END) as fast_track_count,
+                        SUM(CASE WHEN routing_tier = 'STANDARD' THEN 1 ELSE 0 END) as standard_count,
+                        SUM(CASE WHEN routing_tier = 'FAIL_FAST' THEN 1 ELSE 0 END) as fail_fast_count,
+                        SUM(CASE WHEN actual_outcome IS NOT NULL THEN 1 ELSE 0 END) as feedback_count
+                    FROM prediction_logs
+                    WHERE tenant_id = ? AND repo = ?
+                    """,
+                    (tenant_id, filter_slug),
+                ).fetchone()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM prediction_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (tenant_id, limit),
+                ).fetchall()
+                agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) as total_predictions,
+                        COALESCE(SUM(estimated_minutes_saved), 0.0) as total_minutes_saved,
+                        COALESCE(AVG(latency_ms), 0.0) as avg_latency_ms,
+                        SUM(CASE WHEN routing_tier = 'FAST_TRACK' THEN 1 ELSE 0 END) as fast_track_count,
+                        SUM(CASE WHEN routing_tier = 'STANDARD' THEN 1 ELSE 0 END) as standard_count,
+                        SUM(CASE WHEN routing_tier = 'FAIL_FAST' THEN 1 ELSE 0 END) as fail_fast_count,
+                        SUM(CASE WHEN actual_outcome IS NOT NULL THEN 1 ELSE 0 END) as feedback_count
+                    FROM prediction_logs
+                    WHERE tenant_id = ?
+                    """,
+                    (tenant_id,),
+                ).fetchone()
+
+        total_min_saved = float(agg["total_minutes_saved"] or 0.0)
+        hours_saved = total_min_saved / 60.0
+        usd_saved = hours_saved * float(ws["cost_per_compute_hour"])
+
+        recent = []
+        for r in rows:
+            hotspots_raw = r["suspected_hotspots_json"] if "suspected_hotspots_json" in r.keys() else "[]"
+            recent.append(
+                {
+                    "prediction_id": r["prediction_id"],
+                    "repo": r["repo"],
+                    "repo_slug": r["repo"],
+                    "branch": r["branch"],
+                    "author": r["author"],
+                    "commit_sha": r["commit_sha"],
+                    "routing_tier": r["routing_tier"],
+                    "outcome_probabilities": json.loads(r["outcome_probabilities_json"]),
+                    "top_risk_factors": json.loads(r["top_risk_factors_json"]),
+                    "recommended_tests": json.loads(r["recommended_tests_json"]),
+                    "suspected_hotspots": json.loads(hotspots_raw or "[]"),
+                    "estimated_minutes_saved": r["estimated_minutes_saved"],
+                    "latency_ms": r["latency_ms"],
+                    "actual_outcome": r["actual_outcome"],
+                    "actual_duration_sec": r["actual_duration_sec"],
+                    "created_at": r["created_at"],
+                }
+            )
+
+        return {
+            "workspace": ws,
+            "backend_mode": self.backend_mode,
+            "api_keys": self.list_api_keys(tenant_id),
+            "connected_repos": self.list_connected_repos(tenant_id),
+            "filter_repo_slug": filter_slug or None,
+            "kpis": {
+                "total_predictions": int(agg["total_predictions"] or 0),
+                "total_minutes_saved": round(total_min_saved, 2),
+                "total_hours_saved": round(hours_saved, 2),
+                "estimated_usd_saved": round(usd_saved, 2),
+                "avg_latency_ms": round(float(agg["avg_latency_ms"] or 0.0), 2),
+                "feedback_count": int(agg["feedback_count"] or 0),
+                "tier_counts": {
+                    "FAST_TRACK": int(agg["fast_track_count"] or 0),
+                    "STANDARD": int(agg["standard_count"] or 0),
+                    "FAIL_FAST": int(agg["fail_fast_count"] or 0),
+                },
+            },
+            "recent_predictions": recent,
+        }

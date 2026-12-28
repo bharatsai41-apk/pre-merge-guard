@@ -1,0 +1,18 @@
+version: "3.9"
+
+services:
+  ci-predictor:
+    build: .
+    container_name: abh26-cld-g17-predictor
+    ports:
+      - "7860:7860"
+    environment:
+      - PORT=7860
+      - UPSTASH_REDIS_URL=${UPSTASH_REDIS_URL:-}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./artifacts:/app/artifacts
+      - ./reports:/app/reports
+    restart: unless-stopped

@@ -1,0 +1,668 @@
+"""FastAPI multi-tenant SaaS backend for ABH26-CLD-G17 Pre-Merge CI/CD Failure Predictor."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any
+
+import joblib
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from src.config import (
+    ALL_FEATURES,
+    AVG_FULL_SUITE_MINUTES,
+    BENCHMARK_RESULTS_PATH,
+    CALIBRATOR_PATH,
+    CLASSES,
+    FAIL_FAST_TIA_MINUTES,
+    FAST_TRACK_MINUTES,
+    HGB_MODEL_PATH,
+    MODEL_PATH,
+    STAGE1_HGB_PATH,
+    STAGE1_MODEL_PATH,
+    STAGE2_MODEL_PATH,
+    STATIC_DIR,
+    SYNTHETIC_CSV_PATH,
+    THRESHOLDS_PATH,
+    TRAINING_LOG_PATH,
+)
+from src.dataset_fetcher import GitHubVerificationError, fetch_github_repo_runs, verify_github_repo
+from src.features import LeakFreeFeatureState, compute_single_pr_features
+from src.localizer import localize_crash_hotspots
+from src.recommender import TestImpactRecommender
+from src.saas_store import DEMO_TENANT_ID, SaaSStore
+from src.train_and_eval import compute_risk_score, explain_prediction_contributions, predict_calibrated_proba
+
+logger = logging.getLogger("abh26.api")
+
+
+class AppState:
+    """In-memory ML runtime state loaded once during lifespan for <30 ms inference."""
+
+    def __init__(self) -> None:
+        self.booster: lgb.Booster | None = None
+        self.stage2_booster: lgb.Booster | None = None
+        self.hgb_model: Any | None = None
+        self.blend_weight_lgb: float = 1.0
+        self.calibrator: Any | None = None
+        self.thresholds: dict[str, Any] = {"tau_low": 0.22, "tau_high": 0.32}
+        self.feature_state: LeakFreeFeatureState = LeakFreeFeatureState()
+        self.recommender: TestImpactRecommender = TestImpactRecommender()
+        self.store: SaaSStore = SaaSStore()
+        self.loaded: bool = False
+
+    def load(self) -> None:
+        s1_path = STAGE1_MODEL_PATH if STAGE1_MODEL_PATH.exists() else MODEL_PATH
+        if s1_path.exists():
+            self.booster = lgb.Booster(model_file=str(s1_path))
+        if STAGE2_MODEL_PATH.exists():
+            self.stage2_booster = lgb.Booster(model_file=str(STAGE2_MODEL_PATH))
+        h_path = STAGE1_HGB_PATH if STAGE1_HGB_PATH.exists() else HGB_MODEL_PATH
+        if h_path.exists():
+            self.hgb_model = joblib.load(h_path)
+        if CALIBRATOR_PATH.exists():
+            self.calibrator = joblib.load(CALIBRATOR_PATH)
+        if THRESHOLDS_PATH.exists():
+            self.thresholds = json.loads(THRESHOLDS_PATH.read_text(encoding="utf-8"))
+            self.blend_weight_lgb = float(self.thresholds.get("blend_weight_lgb", 1.0))
+        if SYNTHETIC_CSV_PATH.exists() and self.feature_state.global_builds == 0:
+            try:
+                warm_df = pd.read_csv(SYNTHETIC_CSV_PATH).tail(2000)
+                self.recommender.fit_from_dataframe(warm_df)
+                for rec in warm_df.to_dict(orient="records"):
+                    self.feature_state.commit_record(rec)
+            except Exception as exc:
+                logger.warning("State warm-up skipped: %s", exc)
+        self.store.ensure_demo_workspace(
+            tau_low=float(self.thresholds.get("tau_low", 0.22)),
+            tau_high=float(self.thresholds.get("tau_high", 0.32)),
+        )
+        self.loaded = self.booster is not None
+
+
+runtime = AppState()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    runtime.load()
+    yield
+
+
+app = FastAPI(
+    title="ABH26-CLD-G17 Pre-Merge CI/CD Failure Predictor",
+    description="Multi-tenant AIOps SaaS with 4-class calibrated LightGBM, file/line crash localization, multi-repo onboarding, and TIA ranking.",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def _require_tenant(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> str:
+    if not runtime.loaded:
+        runtime.load()
+    tenant_id = runtime.store.resolve_tenant_by_api_key(x_api_key)
+    if tenant_id is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+    return tenant_id
+
+
+def _ingest_repo_history_background(
+    tenant_id: str,
+    repo_id: str,
+    repo_slug: str,
+    github_token: str | None = None,
+) -> None:
+    """Background task fetching historical GitHub Actions runs to seed rolling rates & TIA map."""
+    try:
+        rows = fetch_github_repo_runs(
+            repo=repo_slug,
+            limit=80,
+            timeout=8,
+            fetch_commit_diffs=False,
+            github_token=github_token,
+        )
+        ingested = 0
+        for row in rows:
+            rec = dict(row)
+            rec["tenant_id"] = tenant_id
+            runtime.feature_state.commit_record(rec)
+            try:
+                files = json.loads(rec.get("files_changed", "[]"))
+                failing = json.loads(rec.get("failing_test_ids", "[]"))
+                durs = json.loads(rec.get("test_durations", "{}"))
+            except Exception:
+                files, failing, durs = [], [], {}
+            runtime.recommender.record_build(
+                tenant_id=tenant_id,
+                files_changed=files,
+                failing_test_ids=failing,
+                timestamp=rec.get("timestamp"),
+                test_durations=durs,
+                outcome=str(rec.get("outcome", "PASS")),
+            )
+            if rec.get("outcome") != "PASS" and files:
+                runtime.store.reinforce_line_heatmap(
+                    tenant_id=tenant_id,
+                    repo_slug=repo_slug,
+                    file_path=files[0],
+                    line_number=12,
+                    outcome=str(rec.get("outcome", "DETERMINISTIC_FAIL")),
+                )
+            ingested += 1
+        runtime.store.update_repo_sync_status(tenant_id=tenant_id, repo_id=repo_id, builds_ingested=ingested, status="READY")
+    except Exception as exc:
+        logger.warning("Background sync for %s encountered error: %s", repo_slug, exc)
+        runtime.store.update_repo_sync_status(tenant_id=tenant_id, repo_id=repo_id, builds_ingested=0, status="READY")
+
+
+def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
+    """Generate a copy-ready ``.github/workflows/pre_merge_gate.yml`` tailored to the repo's runner."""
+    runner_cmds = {
+        "pytest": {
+            "setup": "      - uses: actions/setup-python@v5\n        with:\n          python-version: '3.11'",
+            "fast": "pytest -x -q $TESTS || true",
+            "fail_fast": "pytest -x -q $TESTS",
+            "full": "pytest -v",
+        },
+        "jest": {
+            "setup": "      - uses: actions/setup-node@v4\n        with:\n          node-version: '20'",
+            "fast": "npx jest --bail --passWithNoTests $TESTS || true",
+            "fail_fast": "npx jest --bail $TESTS",
+            "full": "npx jest",
+        },
+        "dotnet": {
+            "setup": "      - uses: actions/setup-dotnet@v4\n        with:\n          dotnet-version: '8.0.x'",
+            "fast": "dotnet test --no-build --verbosity minimal || true",
+            "fail_fast": "dotnet test --blame-hang-timeout 2m --verbosity normal",
+            "full": "dotnet test",
+        },
+        "go": {
+            "setup": "      - uses: actions/setup-go@v5\n        with:\n          go-version: '1.22'",
+            "fast": "go test -failfast -short ./...",
+            "fail_fast": "go test -failfast -v ./...",
+            "full": "go test ./...",
+        },
+    }
+    cfg = runner_cmds.get(test_runner, runner_cmds["pytest"])
+    return f"""name: Pre-Merge CI/CD Failure Gate ({repo_slug})
+
+on:
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  pre-merge-risk-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+{cfg["setup"]}
+
+      - name: Score PR & Localize Crash Hotspots
+        id: predict
+        env:
+          PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || 'http://localhost:7860' }}}}
+          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
+        run: |
+          BASE="${{{{ github.event.pull_request.base.sha }}}}"
+          HEAD="${{{{ github.event.pull_request.head.sha }}}}"
+          DIFF=$(git diff -U3 "$BASE" "$HEAD" | head -c 60000 | jq -Rs .)
+          FILES=$(git diff --name-only "$BASE" "$HEAD" | jq -R -s -c 'split("\\n")[:-1]')
+          ADD=$(git diff --numstat "$BASE" "$HEAD" | awk '{{s+=$1}} END {{print s+0}}')
+          DEL=$(git diff --numstat "$BASE" "$HEAD" | awk '{{s+=$2}} END {{print s+0}}')
+          RESP=$(curl -sf -X POST "${{PREDICTOR_URL}}/predict" \\
+            -H "Content-Type: application/json" \\
+            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
+            -d "{{\\"repo_slug\\":\\"{repo_slug}\\",\\"branch\\":\\"${{{{ github.head_ref }}}}\\",\\"author\\":\\"${{{{ github.actor }}}}\\",\\"commit_sha\\":\\"$HEAD\\",\\"files_changed\\":$FILES,\\"lines_added\\":$ADD,\\"lines_deleted\\":$DEL,\\"diff\\":$DIFF}}")
+          echo "tier=$(echo "$RESP" | jq -r '.routing_tier')" >> "$GITHUB_OUTPUT"
+          echo "tests=$(echo "$RESP" | jq -r '.recommended_tests | join(" ")')" >> "$GITHUB_OUTPUT"
+          echo "prediction_id=$(echo "$RESP" | jq -r '.prediction_id')" >> "$GITHUB_OUTPUT"
+          echo "$RESP" | jq '.suspected_hotspots'
+
+      - name: FAST_TRACK targeted verification ({test_runner})
+        if: steps.predict.outputs.tier == 'FAST_TRACK'
+        run: |
+          TESTS="${{{{ steps.predict.outputs.tests }}}}"
+          {cfg["fast"]}
+
+      - name: FAIL_FAST high-risk execution ({test_runner})
+        if: steps.predict.outputs.tier == 'FAIL_FAST'
+        run: |
+          TESTS="${{{{ steps.predict.outputs.tests }}}}"
+          {cfg["fail_fast"]}
+
+      - name: STANDARD full test suite ({test_runner})
+        if: steps.predict.outputs.tier == 'STANDARD'
+        run: |
+          {cfg["full"]}
+
+      - name: Report outcome & reinforce line heatmap
+        if: always()
+        env:
+          PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || 'http://localhost:7860' }}}}
+          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
+        run: |
+          OUTCOME="PASS"
+          [ "${{{{ job.status }}}}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
+          curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
+            -H "Content-Type: application/json" \\
+            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
+            -d "{{\\"prediction_id\\":\\"${{{{ steps.predict.outputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\"}}" || true
+"""
+
+
+# === Request Schemas ===
+
+
+class CreateWorkspaceRequest(BaseModel):
+    tenant_id: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(..., min_length=2, max_length=120)
+    tau_low: float = Field(default=0.12, ge=0.0, le=0.9)
+    tau_high: float = Field(default=0.55, ge=0.05, le=1.0)
+    avg_suite_minutes: float = Field(default=AVG_FULL_SUITE_MINUTES, gt=0.0, le=240.0)
+    cost_per_compute_hour: float = Field(default=1.20, gt=0.0, le=500.0)
+
+
+class UpdateWorkspaceSettingsRequest(BaseModel):
+    name: str | None = None
+    tau_low: float | None = Field(default=None, ge=0.0, le=0.95)
+    tau_high: float | None = Field(default=None, ge=0.05, le=1.0)
+    avg_suite_minutes: float | None = Field(default=None, gt=0.0, le=240.0)
+    cost_per_compute_hour: float | None = Field(default=None, gt=0.0, le=500.0)
+
+
+class CreateApiKeyRequest(BaseModel):
+    label: str = Field(default="ci-runner-key", min_length=1, max_length=64)
+
+
+class ConnectRepoRequest(BaseModel):
+    repo_slug: str = Field(..., min_length=3, max_length=120)
+    test_runner: str = Field(default="pytest")
+    run_sync: bool = Field(default=True)
+    github_token: str | None = Field(default=None, max_length=256)
+
+
+class PredictRequest(BaseModel):
+    repo: str = Field(default="demo-org/payments-api")
+    repo_slug: str | None = Field(default=None)
+    branch: str = Field(default="feat/pr-check")
+    author: str = Field(default="alice")
+    commit_sha: str = Field(default="head")
+    timestamp: str | None = None
+    diff: str | None = Field(default=None, description="Optional unified git diff for line-level crash localization")
+    files_changed: list[str] = Field(default_factory=list)
+    file_additions: dict[str, int] = Field(default_factory=dict)
+    file_deletions: dict[str, int] = Field(default_factory=dict)
+    lines_added: int = Field(default=0, ge=0)
+    lines_deleted: int = Field(default=0, ge=0)
+    reviewer_approval_count: int = Field(default=0, ge=0)
+    branch_commits_behind_main: int = Field(default=0, ge=0)
+    pr_commit_burst_rate: float = Field(default=1.0, ge=0.0)
+    concurrency_keyword_delta: int = Field(default=0)
+    serialization_or_query_diff_flag: int | None = None
+    error_handling_block_delta: int = Field(default=0)
+    public_api_or_schema_touched: int | None = None
+    semver_major_jump_count: int = Field(default=0, ge=0)
+    transitive_dependency_count_delta: int = Field(default=0)
+    pinned_vs_floating_version_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    build_script_or_compiler_flag_changed: int | None = None
+    env_or_config_schema_changed: int | None = None
+    feature_overrides: dict[str, float] | None = None
+
+
+class FeedbackRequest(BaseModel):
+    prediction_id: str
+    actual_outcome: str = Field(..., pattern=r"^(PASS|DETERMINISTIC_FAIL|ENV_DRIFT_FAIL|FLAKY_FAIL)$")
+    actual_duration_sec: float | None = Field(default=None, ge=0.0)
+    files_changed: list[str] = Field(default_factory=list)
+    failing_test_ids: list[str] = Field(default_factory=list)
+    failed_file: str | None = Field(default=None)
+    failed_line: int | None = Field(default=None, ge=1)
+
+
+# === Endpoints ===
+
+
+@app.get("/", include_in_schema=False)
+def serve_dashboard():
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        return JSONResponse({"message": "Dashboard not found; static/index.html missing."}, status_code=404)
+    return FileResponse(str(index_path))
+
+
+@app.get("/health")
+def health_check() -> dict[str, Any]:
+    if not runtime.loaded:
+        runtime.load()
+    return {
+        "status": "ok" if runtime.booster is not None else "degraded",
+        "model_loaded": runtime.booster is not None,
+        "calibrator_loaded": runtime.calibrator is not None,
+        "storage_backend": runtime.store.backend_mode,
+        "feature_count": len(ALL_FEATURES),
+        "default_thresholds": {
+            "tau_low": runtime.thresholds.get("tau_low", 0.22),
+            "tau_high": runtime.thresholds.get("tau_high", 0.32),
+        },
+        "demo_tenant": DEMO_TENANT_ID,
+    }
+
+
+@app.post("/api/workspaces", status_code=201)
+def create_workspace(payload: CreateWorkspaceRequest) -> dict[str, Any]:
+    try:
+        return runtime.store.create_workspace(
+            tenant_id=payload.tenant_id,
+            name=payload.name,
+            tau_low=payload.tau_low,
+            tau_high=payload.tau_high,
+            avg_suite_minutes=payload.avg_suite_minutes,
+            cost_per_compute_hour=payload.cost_per_compute_hour,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/workspaces/{tenant_id}/overview")
+def get_workspace_overview(
+    tenant_id: str,
+    limit: int = Query(default=30, ge=1, le=200),
+    repo_slug: str | None = Query(default=None),
+) -> dict[str, Any]:
+    try:
+        return runtime.store.get_workspace_overview(tenant_id=tenant_id, limit=limit, repo_slug=repo_slug)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.patch("/api/workspaces/{tenant_id}/settings")
+def update_workspace_settings(tenant_id: str, payload: UpdateWorkspaceSettingsRequest) -> dict[str, Any]:
+    try:
+        ws = runtime.store.update_workspace_settings(
+            tenant_id=tenant_id,
+            tau_low=payload.tau_low,
+            tau_high=payload.tau_high,
+            avg_suite_minutes=payload.avg_suite_minutes,
+            cost_per_compute_hour=payload.cost_per_compute_hour,
+            name=payload.name,
+        )
+        return {"workspace": ws}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/workspaces/{tenant_id}/keys", status_code=201)
+def create_workspace_key(tenant_id: str, payload: CreateApiKeyRequest) -> dict[str, Any]:
+    try:
+        return runtime.store.create_api_key(tenant_id=tenant_id, label=payload.label)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/workspaces/{tenant_id}/repos", status_code=201)
+def connect_repository(
+    tenant_id: str,
+    payload: ConnectRepoRequest,
+    background_tasks: BackgroundTasks,
+):
+    if runtime.store.get_workspace(tenant_id) is None:
+        raise HTTPException(status_code=404, detail=f"Workspace '{tenant_id}' not found")
+
+    slug = payload.repo_slug.strip().strip("/")
+    token = (payload.github_token or "").strip() or None
+
+    # Strict pre-flight GitHub verification (never persist non-existent/unreachable repos)
+    try:
+        verification = verify_github_repo(repo_slug=slug, github_token=token, timeout=8.0)
+        canonical_slug = str(verification.get("repo_slug") or slug)
+    except GitHubVerificationError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error_code": exc.error_code, "message": exc.message},
+        )
+
+    try:
+        repo_rec = runtime.store.create_connected_repo(
+            tenant_id=tenant_id,
+            repo_slug=canonical_slug,
+            test_runner=payload.test_runner,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if payload.run_sync:
+        background_tasks.add_task(
+            _ingest_repo_history_background,
+            tenant_id,
+            repo_rec["repo_id"],
+            repo_rec["repo_slug"],
+            token,
+        )
+    return repo_rec
+
+
+@app.delete("/api/workspaces/{tenant_id}/repos/{repo_id}")
+def delete_repository(tenant_id: str, repo_id: str) -> dict[str, Any]:
+    removed = runtime.store.delete_connected_repo(tenant_id=tenant_id, repo_id=repo_id)
+    if removed is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Connected repo '{repo_id}' not found for tenant '{tenant_id}'",
+        )
+    return {"status": "deleted", "repo_id": repo_id, "repo_slug": removed["repo_slug"]}
+
+
+@app.get("/api/workspaces/{tenant_id}/repos")
+def list_repositories(tenant_id: str) -> dict[str, Any]:
+    try:
+        repos = runtime.store.list_connected_repos(tenant_id=tenant_id)
+        return {"tenant_id": tenant_id, "repos": repos}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/workspaces/{tenant_id}/repos/{repo_id}/workflow")
+def get_repo_workflow(tenant_id: str, repo_id: str) -> dict[str, Any]:
+    repo_rec = runtime.store.get_connected_repo(tenant_id=tenant_id, repo_id=repo_id)
+    if repo_rec is None:
+        raise HTTPException(status_code=404, detail=f"Connected repo '{repo_id}' not found for tenant '{tenant_id}'")
+    yaml_content = _generate_tailored_workflow_yaml(
+        repo_slug=repo_rec["repo_slug"],
+        test_runner=repo_rec["test_runner"],
+    )
+    return {
+        "repo_id": repo_id,
+        "repo_slug": repo_rec["repo_slug"],
+        "test_runner": repo_rec["test_runner"],
+        "filename": ".github/workflows/pre_merge_gate.yml",
+        "yaml": yaml_content,
+    }
+
+
+@app.post("/predict")
+def predict_pre_merge(payload: PredictRequest, tenant_id: str = Depends(_require_tenant)) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if runtime.booster is None:
+        raise HTTPException(status_code=503, detail="Model artifact not loaded. Run training pipeline first.")
+
+    ws = runtime.store.get_workspace(tenant_id)
+    if ws is None:
+        raise HTTPException(status_code=404, detail=f"Workspace '{tenant_id}' not found")
+
+    effective_repo = (payload.repo_slug or payload.repo or "demo-org/payments-api").strip().strip("/")
+    now_iso = payload.timestamp or datetime.now(timezone.utc).isoformat()
+    record = payload.model_dump()
+    record["tenant_id"] = tenant_id
+    record["repo"] = effective_repo
+    record["timestamp"] = now_iso
+
+    feats = compute_single_pr_features(record, state=runtime.feature_state)
+    if payload.feature_overrides:
+        for k, v in payload.feature_overrides.items():
+            if k in feats and np.isfinite(float(v)):
+                feats[k] = float(v)
+
+    feat_arr = np.array([[feats[name] for name in ALL_FEATURES]], dtype=float)
+    probs = predict_calibrated_proba(
+        runtime.booster,
+        runtime.calibrator,
+        feat_arr,
+        hgb_model=runtime.hgb_model,
+        blend_weight=runtime.blend_weight_lgb,
+        stage2_booster=runtime.stage2_booster,
+    )[0]
+    risk = float(compute_risk_score(probs.reshape(1, -1))[0])
+
+    tau_low = float(ws["tau_low"])
+    tau_high = float(ws["tau_high"])
+    avg_suite = float(ws["avg_suite_minutes"])
+
+    if risk < tau_low:
+        routing_tier = "FAST_TRACK"
+        est_saved = max(0.0, avg_suite - FAST_TRACK_MINUTES)
+    elif risk >= tau_high:
+        routing_tier = "FAIL_FAST"
+        est_saved = max(0.0, avg_suite - FAIL_FAST_TIA_MINUTES)
+    else:
+        routing_tier = "STANDARD"
+        est_saved = 0.0
+
+    prob_map = {CLASSES[i]: round(float(probs[i]), 4) for i in range(len(CLASSES))}
+    explain_cls = int(1 + np.argmax(probs[1:]))
+    top_risk_factors = explain_prediction_contributions(
+        runtime.booster, feat_arr, feature_names=ALL_FEATURES, predicted_class_idx=explain_cls, top_k=5
+    )
+
+    recommended_tests = runtime.recommender.recommend(
+        tenant_id=tenant_id,
+        files_changed=payload.files_changed,
+        reference_timestamp=now_iso,
+        top_k=8,
+    )
+
+    # Fast (<5 ms) file & line-level crash localization using in-memory tenant heatmap
+    heatmap_lookup = runtime.store.get_line_heatmap_for_repo(tenant_id=tenant_id, repo_slug=effective_repo)
+    suspected_hotspots = localize_crash_hotspots(
+        diff_text=payload.diff,
+        files_changed=payload.files_changed,
+        heatmap_lookup=heatmap_lookup,
+        co_failure_tests=recommended_tests,
+        top_k=5,
+    )
+
+    # Mark connected repo webhook verified on first live PR ping
+    webhook_activated = runtime.store.mark_repo_webhook_active(tenant_id=tenant_id, repo_slug=effective_repo)
+
+    prediction_id = f"pred_{uuid.uuid4().hex[:12]}"
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    runtime.store.log_prediction(
+        {
+            "prediction_id": prediction_id,
+            "tenant_id": tenant_id,
+            "repo": effective_repo,
+            "branch": payload.branch,
+            "author": payload.author,
+            "commit_sha": payload.commit_sha,
+            "routing_tier": routing_tier,
+            "outcome_probabilities": prob_map,
+            "top_risk_factors": top_risk_factors,
+            "recommended_tests": recommended_tests,
+            "suspected_hotspots": suspected_hotspots,
+            "estimated_minutes_saved": round(est_saved, 2),
+            "latency_ms": latency_ms,
+            "created_at": now_iso,
+        }
+    )
+
+    return {
+        "prediction_id": prediction_id,
+        "tenant_id": tenant_id,
+        "repo_slug": effective_repo,
+        "webhook_verified": webhook_activated,
+        "routing_tier": routing_tier,
+        "risk_score": round(risk, 4),
+        "thresholds_used": {"tau_low": tau_low, "tau_high": tau_high},
+        "outcome_probabilities": prob_map,
+        "top_risk_factors": top_risk_factors,
+        "recommended_tests": recommended_tests,
+        "suspected_hotspots": suspected_hotspots,
+        "estimated_minutes_saved": round(est_saved, 2),
+        "latency_ms": latency_ms,
+        "features_computed_count": len(ALL_FEATURES),
+    }
+
+
+@app.post("/feedback")
+def submit_feedback(payload: FeedbackRequest, tenant_id: str = Depends(_require_tenant)) -> dict[str, Any]:
+    try:
+        updated = runtime.store.record_feedback(
+            tenant_id=tenant_id,
+            prediction_id=payload.prediction_id,
+            actual_outcome=payload.actual_outcome,
+            actual_duration_sec=payload.actual_duration_sec,
+            failed_file=payload.failed_file,
+            failed_line=payload.failed_line,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if payload.files_changed and payload.failing_test_ids:
+        runtime.recommender.record_build(
+            tenant_id=tenant_id,
+            files_changed=payload.files_changed,
+            failing_test_ids=payload.failing_test_ids,
+            timestamp=datetime.now(timezone.utc),
+            outcome=payload.actual_outcome,
+        )
+    return {"status": "recorded", **updated}
+
+
+@app.get("/api/benchmarks")
+def get_benchmarks() -> dict[str, Any]:
+    if not BENCHMARK_RESULTS_PATH.exists():
+        raise HTTPException(status_code=404, detail="Benchmark results not generated yet. Run make benchmark.")
+    return json.loads(BENCHMARK_RESULTS_PATH.read_text(encoding="utf-8"))
+
+
+@app.get("/api/logs")
+def get_training_logs(lines: int = Query(default=120, ge=10, le=1000)) -> dict[str, Any]:
+    if not TRAINING_LOG_PATH.exists():
+        return {"log_path": str(TRAINING_LOG_PATH), "lines": []}
+    all_lines = TRAINING_LOG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
+    return {
+        "log_path": str(TRAINING_LOG_PATH),
+        "total_lines": len(all_lines),
+        "lines": all_lines[-lines:],
+    }

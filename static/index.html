@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ABH26-CLD-G17 · Pre-Merge CI/CD Predictor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Slide-over Backdrop -->
+    <div id="backdrop" class="backdrop" onclick="closeOverlays()"></div>
+
+    <!-- Responsive Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Main Navigation">
+      <div class="brand">
+        <div class="brand-mark">G17</div>
+        <div>
+          <div class="brand-title">PreMerge Guard</div>
+          <div class="brand-sub mono">ABH26-CLD-G17 · v2.0</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-btn active" data-view="overview" onclick="switchView('overview')">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Overview &amp; PR Feed</span>
+        </button>
+        <button class="nav-btn" data-view="repos" onclick="switchView('repos')">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15M15.5 7.5 13 15"/></svg>
+          <span>Connected Repos</span>
+        </button>
+        <button class="nav-btn" data-view="simulator" onclick="switchView('simulator')">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          <span>PR Diff Simulator</span>
+        </button>
+        <button class="nav-btn" data-view="policy" onclick="switchView('policy')">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V10M18 20V4M6 20v-4"/></svg>
+          <span>Policy, Keys &amp; Gold 500</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;">
+          <span style="color:var(--text-muted)">API Status</span>
+          <span id="healthBadge" class="badge badge-zinc"><span class="dot"></span>Checking</span>
+        </div>
+        <button class="btn btn-sm" style="width:100%" onclick="toggleTheme()" id="themeBtn">Switch to Light Mode</button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-area">
+      <!-- Mobile Top Bar (<1024px) -->
+      <div class="mobile-bar">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="btn btn-icon" aria-label="Open menu" onclick="toggleSidebar(true)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <span style="font-weight:600;font-size:13.5px;">PreMerge Guard</span>
+        </div>
+        <button class="btn btn-sm" onclick="toggleTheme()" id="mobileThemeBtn">Theme</button>
+      </div>
+
+      <!-- Sticky Workspace Top Bar -->
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="pageTitle">Overview &amp; Live PR Feed</h1>
+          <p id="pageSubtitle">45-parameter leak-free prediction · Two-Stage Ensemble · Line-level crash localization</p>
+        </div>
+        <div class="topbar-actions">
+          <input id="activeTenant" class="input input-sm mono" value="demo-workspace" style="width:150px" aria-label="Workspace Tenant ID" />
+          <button class="btn btn-sm btn-primary" onclick="refreshCurrentView()">Refresh</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: OVERVIEW & LIVE PR FEED -->
+        <section id="view-overview" class="view-panel active">
+          <div class="kpi-grid reveal">
+            <div class="card">
+              <div class="kpi-label"><span>Predictions Scored</span><span class="badge badge-zinc">45 feats</span></div>
+              <div id="kpiTotal" class="kpi-value tabular"><span class="skeleton"></span></div>
+            </div>
+            <div class="card">
+              <div class="kpi-label"><span>Compute Saved</span><span class="badge badge-emerald">TIA</span></div>
+              <div id="kpiHours" class="kpi-value kpi-accent tabular"><span class="skeleton"></span></div>
+            </div>
+            <div class="card">
+              <div class="kpi-label"><span>Estimated ROI</span><span class="badge badge-zinc">USD</span></div>
+              <div id="kpiUsd" class="kpi-value tabular"><span class="skeleton"></span></div>
+            </div>
+            <div class="card">
+              <div class="kpi-label"><span>Avg Inference</span><span class="badge badge-emerald">&lt;30 ms</span></div>
+              <div id="kpiLatency" class="kpi-value tabular"><span class="skeleton"></span></div>
+            </div>
+          </div>
+
+          <div class="two-col reveal">
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Routing Tier Distribution</h2>
+                <span id="backendBadge" class="badge badge-zinc">sqlite</span>
+              </div>
+              <div class="chart-box"><canvas id="tierChart"></canvas></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Live PR Risk &amp; Localization Feed</h2>
+                  <span class="card-sub">Click any PR row to inspect exact file &amp; line crash hotspots</span>
+                </div>
+                <select id="repoFilter" class="select input-sm mono" style="width:auto;min-width:165px" onchange="loadOverview()" aria-label="Filter by repository">
+                  <option value="">All repositories</option>
+                </select>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Repo / Branch</th>
+                      <th>Author</th>
+                      <th>Tier</th>
+                      <th>Top Hotspot</th>
+                      <th>Saved</th>
+                      <th>Latency</th>
+                      <th>Outcome</th>
+                    </tr>
+                  </thead>
+                  <tbody id="feedBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: CONNECTED REPOSITORIES -->
+        <section id="view-repos" class="view-panel">
+          <div class="card reveal">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Onboard GitHub Repository</h2>
+                <span class="card-sub">Seeds historical CI failure rates, TIA co-failure graph, and line heatmaps automatically</span>
+              </div>
+            </div>
+            <div class="form-grid" style="align-items:end;">
+              <div>
+                <label class="field-label" for="newRepoSlug">GitHub Repo (owner/repo)</label>
+                <input id="newRepoSlug" class="input mono" placeholder="psf/requests" value="psf/requests" />
+              </div>
+              <div>
+                <label class="field-label" for="newRepoRunner">Test Framework</label>
+                <select id="newRepoRunner" class="select mono">
+                  <option value="pytest">pytest (Python)</option>
+                  <option value="jest">jest (Node/TS)</option>
+                  <option value="dotnet">dotnet test (.NET)</option>
+                  <option value="go">go test (Go)</option>
+                </select>
+              </div>
+              <div>
+                <button id="connectRepoBtn" class="btn btn-primary" style="width:100%" onclick="connectRepo()">Connect &amp; Sync History</button>
+              </div>
+            </div>
+
+            <div id="githubTokenWrap" style="display:none;margin-top:12px;">
+              <label class="field-label" for="newRepoToken">GitHub Personal Access Token (optional, for private repos or higher rate limits)</label>
+              <input id="newRepoToken" type="password" class="input mono" placeholder="github_pat_..." autocomplete="off" />
+            </div>
+
+            <div id="repoErrorBanner" class="alert-danger" role="alert" aria-live="assertive">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+              <div>
+                <strong id="repoErrorCode">REPO_NOT_FOUND</strong>
+                <div id="repoErrorMessage"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card reveal">
+            <div class="card-header">
+              <h2 class="card-title">Connected Repositories</h2>
+              <span class="card-sub">Status flips to <code class="mono">WEBHOOK_ACTIVE</code> automatically on first live PR ping</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Repository</th>
+                    <th>Runner</th>
+                    <th>Sync Status</th>
+                    <th>Builds Seeded</th>
+                    <th>Webhook</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="reposBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: INTERACTIVE PR DIFF SIMULATOR -->
+        <section id="view-simulator" class="view-panel">
+          <div class="card reveal">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Interactive PR &amp; Line-Level Crash Simulator</h2>
+                <span class="card-sub">Paste any unified git diff to pinpoint suspected crash lines in &lt;5 ms</span>
+              </div>
+              <div class="pill-group">
+                <button class="pill" onclick="applyDiffPreset('docs')">Docs PR</button>
+                <button class="pill" onclick="applyDiffPreset('auth')">Auth Concurrency Bug</button>
+                <button class="pill" onclick="applyDiffPreset('docker')">Silent Dockerfile Bump</button>
+              </div>
+            </div>
+
+            <div class="form-grid" style="margin-bottom:12px;">
+              <div>
+                <label class="field-label" for="simApiKey">Workspace API Key</label>
+                <input id="simApiKey" class="input mono" value="sk_live_demo_abh26_cld_g17_0001" />
+              </div>
+              <div>
+                <label class="field-label" for="simRepo">Repository Slug</label>
+                <input id="simRepo" class="input mono" value="demo-org/payments-api" />
+              </div>
+              <div>
+                <label class="field-label" for="simAuthor">Author</label>
+                <input id="simAuthor" class="input mono" value="alice" />
+              </div>
+              <div>
+                <label class="field-label" for="simBranch">Branch</label>
+                <input id="simBranch" class="input mono" value="feat/token-refresh" />
+              </div>
+              <div>
+                <label class="field-label" for="simApprovals">Reviewer Approvals</label>
+                <input id="simApprovals" type="number" min="0" value="0" class="input mono" />
+              </div>
+              <div>
+                <label class="field-label" for="simSemver">Major Semver Jumps</label>
+                <input id="simSemver" type="number" min="0" value="0" class="input mono" />
+              </div>
+            </div>
+
+            <div style="margin-bottom:12px;">
+              <label class="field-label" for="simDiff">Unified Git Diff (<code>@@ -old +new @@</code>)</label>
+              <textarea id="simDiff" rows="9" class="textarea"></textarea>
+            </div>
+
+            <button id="runSimBtn" class="btn btn-primary" onclick="runSimulation()">Predict Risk &amp; Localize Crash Lines</button>
+          </div>
+
+          <div id="simResult" class="two-col reveal" style="display:none;">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-sub">Routing Decision</div>
+                  <div id="resTier" style="font-size:20px;font-weight:700;margin-top:2px;">-</div>
+                </div>
+                <div style="text-align:right;font-size:12px;color:var(--text-secondary)" class="mono">
+                  <div>Latency: <strong id="resLatency" style="color:var(--accent-text)">-</strong></div>
+                  <div>Saved: <strong id="resSaved">-</strong></div>
+                  <div>Risk: <strong id="resRisk">-</strong></div>
+                </div>
+              </div>
+              <div class="chart-box" style="height:210px;margin-bottom:14px;"><canvas id="probChart"></canvas></div>
+              <h3 class="card-title" style="margin-bottom:8px;">TIA Recommended Tests</h3>
+              <div id="resTests" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Suspected Crash Files &amp; Line Numbers</h2>
+                <span class="badge badge-red">Top 5 Hotspots</span>
+              </div>
+              <div id="resHotspots" style="display:flex;flex-direction:column;gap:10px;"></div>
+              <h3 class="card-title" style="margin:16px 0 8px;">Top TreeSHAP Risk Factors</h3>
+              <div id="resFactors" style="display:flex;flex-direction:column;gap:6px;"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: POLICY, API KEYS & GOLD 500 BENCHMARKS -->
+        <section id="view-policy" class="view-panel">
+          <div class="equal-grid reveal">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Routing Policy Thresholds</h2></div>
+              <div style="display:flex;flex-direction:column;gap:12px;">
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12px;">
+                    <span class="field-label" style="margin:0;">tau_low (FAST_TRACK cutoff)</span>
+                    <span id="lblTauLow" class="mono">0.22</span>
+                  </div>
+                  <input id="setTauLow" type="range" min="0.05" max="0.60" step="0.01" value="0.22" oninput="lblTauLow.textContent=Number(this.value).toFixed(2)" />
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12px;">
+                    <span class="field-label" style="margin:0;">tau_high (FAIL_FAST cutoff)</span>
+                    <span id="lblTauHigh" class="mono">0.32</span>
+                  </div>
+                  <input id="setTauHigh" type="range" min="0.20" max="0.95" step="0.01" value="0.32" oninput="lblTauHigh.textContent=Number(this.value).toFixed(2)" />
+                </div>
+                <div class="form-grid">
+                  <div>
+                    <label class="field-label" for="setSuiteMin">Avg Suite (min)</label>
+                    <input id="setSuiteMin" type="number" step="0.5" class="input mono" value="18" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="setCostHr">Cost / Compute Hr ($)</label>
+                    <input id="setCostHr" type="number" step="0.1" class="input mono" value="1.20" />
+                  </div>
+                </div>
+                <button class="btn btn-primary" onclick="saveSettings()">Save Workspace Policy</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">API Key Rotation (SHA-256)</h2></div>
+              <div style="display:flex;gap:8px;margin-bottom:10px;">
+                <input id="newKeyLabel" class="input mono" value="github-actions-prod" />
+                <button class="btn btn-primary" onclick="mintApiKey()">Generate</button>
+              </div>
+              <div id="newKeyBanner" class="badge badge-amber mono" style="display:none;width:100%;padding:8px 10px;border-radius:8px;white-space:normal;word-break:break-all;margin-bottom:10px;"></div>
+              <div id="keysList" style="display:flex;flex-direction:column;gap:6px;font-size:12px;"></div>
+            </div>
+          </div>
+
+          <div class="two-col reveal">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Real GitHub vs. Gold 500 Holdout</h2></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Metric</th><th>Real GitHub</th><th>Gold 500</th></tr></thead>
+                  <tbody id="benchCompareBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">4-Group Feature Ablation (PR-AUC)</h2></div>
+              <div class="chart-box"><canvas id="ablationChart"></canvas></div>
+            </div>
+          </div>
+
+          <div id="stressCards" class="equal-grid reveal"></div>
+
+          <div class="card reveal">
+            <div class="card-header"><h2 class="card-title">Top-45 Feature Importance (Gain %)</h2></div>
+            <div class="chart-box-tall"><canvas id="fiChart"></canvas></div>
+          </div>
+
+          <div class="card reveal">
+            <div class="card-header">
+              <h2 class="card-title">Live Training &amp; Eval Log</h2>
+              <button class="btn btn-sm" onclick="loadLogs()">Reload Logs</button>
+            </div>
+            <pre id="logsBox" class="code-block" style="max-height:280px;overflow-y:auto;">Click Reload Logs to inspect training telemetry...</pre>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-Over PR Detail Drawer -->
+  <aside id="prDrawer" class="drawer" aria-label="PR Prediction Details">
+    <div class="drawer-header">
+      <div>
+        <div id="drawerRepo" class="mono" style="font-size:13px;font-weight:600;">-</div>
+        <div id="drawerSub" style="font-size:11.5px;color:var(--text-muted);">-</div>
+      </div>
+      <button class="btn btn-sm" onclick="closeOverlays()">Close</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Tailored Workflow YAML Modal -->
+  <div id="yamlModal" class="modal-overlay" onclick="if(event.target===this) closeOverlays()">
+    <div class="modal-card">
+      <div class="card-header">
+        <div>
+          <h2 id="yamlModalTitle" class="card-title">GitHub Actions Workflow</h2>
+          <span class="card-sub mono">.github/workflows/pre_merge_gate.yml</span>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-sm btn-primary" onclick="copyWorkflowYaml()">Copy YAML</button>
+          <button class="btn btn-sm" onclick="closeOverlays()">Close</button>
+        </div>
+      </div>
+      <pre id="yamlModalContent" class="code-block" style="max-height:60vh;overflow-y:auto;"></pre>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

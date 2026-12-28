@@ -1,0 +1,60 @@
+2026-12-28 19:52:17 | INFO    | ========================================================================
+2026-12-28 19:52:17 | INFO    | Starting TWO-STAGE HIERARCHICAL pipeline for [real_github] | rows=1006 | features=45 | trials=25
+2026-12-28 19:52:17 | INFO    | [real_github] Class distribution: {'PASS': 832, 'DETERMINISTIC_FAIL': 104, 'FLAKY_FAIL': 63, 'ENV_DRIFT_FAIL': 7}
+2026-12-28 19:52:17 | INFO    | [real_github] per_repo_chronological 70/15/15 split | Train=702 | Val=151 | Test=153
+2026-12-28 19:52:26 | INFO    | [real_github] Stage-1 LightGBM (25-trial search) | best_val_PR_AUC=0.6108 | best_iter=292 | cfg={'num_leaves': 15, 'max_depth': 5, 'learning_rate': 0.04, 'min_child_samples': 12, 'colsample_bytree': 0.95, 'subsample': 0.85, 'reg_alpha': 0.0, 'reg_lambda': 3.5}
+2026-12-28 19:52:33 | INFO    | [real_github] Stage-1 Ensemble blend | w_LGB=0.80 | w_HGB=0.20 | val_PR_AUC=0.6152 | cal=temperature
+2026-12-28 19:52:33 | INFO    | [real_github] Stage-2 Failure Specialist | train_failures=152 | best_iter=126
+2026-12-28 19:52:33 | INFO    | [real_github] Calibration (temperature) | Val Brier: 0.13998 -> 0.13666 | Test Brier: 0.09420 -> 0.09528
+2026-12-28 19:52:34 | INFO    | [real_github] Holdout Test | failure_PR_AUC=0.3524 | macro_PR_AUC=0.3478 | macro_F1=0.3196 | Brier=0.09528 | det_recall=1.000 | saved=25.15h | FAST=66.7% STD=20.3% FF=13.1%
+2026-12-28 19:52:34 | INFO    | [real_github] Saved two-stage artifacts -> C:\Users\Bhara\ci-cd-project\artifacts\stage1_lgb_real.txt, C:\Users\Bhara\ci-cd-project\artifacts\stage2_lgb_real.txt, C:\Users\Bhara\ci-cd-project\artifacts\calibrator_real.joblib
+2026-12-28 19:52:35 | INFO    | ========================================================================
+2026-12-28 19:52:35 | INFO    | Starting TWO-STAGE HIERARCHICAL pipeline for [synthetic_gold_500] | rows=16000 | features=45 | trials=25
+2026-12-28 19:52:35 | INFO    | [synthetic_gold_500] Class distribution: {'PASS': 10775, 'DETERMINISTIC_FAIL': 2536, 'FLAKY_FAIL': 1554, 'ENV_DRIFT_FAIL': 1135}
+2026-12-28 19:52:35 | INFO    | [synthetic_gold_500] global_chronological 70/15/15 split | Train=11200 | Val=2400 | Test=2400
+2026-12-28 19:53:36 | INFO    | [synthetic_gold_500] Stage-1 LightGBM (25-trial search) | best_val_PR_AUC=0.6700 | best_iter=155 | cfg={'num_leaves': 15, 'max_depth': 7, 'learning_rate': 0.04, 'min_child_samples': 25, 'colsample_bytree': 0.65, 'subsample': 0.95, 'reg_alpha': 0.5, 'reg_lambda': 5.0}
+2026-12-28 19:53:54 | INFO    | [synthetic_gold_500] Stage-1 Ensemble blend | w_LGB=1.00 | w_HGB=0.00 | val_PR_AUC=0.6700 | cal=isotonic
+2026-12-28 19:53:56 | INFO    | [synthetic_gold_500] Stage-2 Failure Specialist | train_failures=3735 | best_iter=156
+2026-12-28 19:53:56 | INFO    | [synthetic_gold_500] Calibration (isotonic) | Val Brier: 0.41130 -> 0.38067 | Test Brier: 0.40642 -> 0.36775
+2026-12-28 19:54:00 | INFO    | [synthetic_gold_500] Holdout Test | failure_PR_AUC=0.5964 | macro_PR_AUC=0.5581 | macro_F1=0.5252 | Brier=0.36775 | det_recall=0.831 | saved=416.70h | FAST=58.9% STD=12.8% FF=28.4%
+2026-12-28 19:54:00 | INFO    | [synthetic_gold_500] Saved two-stage artifacts -> C:\Users\Bhara\ci-cd-project\artifacts\stage1_lgb.txt, C:\Users\Bhara\ci-cd-project\artifacts\stage2_lgb.txt, C:\Users\Bhara\ci-cd-project\artifacts\calibrator.joblib
+2026-12-28 19:54:00 | INFO    | Exported 45-feature importance ranking -> C:\Users\Bhara\ci-cd-project\artifacts\feature_importance.json
+2026-12-28 19:54:00 | INFO    | Dual-dataset two-stage hierarchical training pipeline completed successfully.
+2026-12-28 19:54:44 | INFO    | Running 4-Group Quantitative Feature Ablation on Gold 500 dataset...
+2026-12-28 19:54:44 | INFO    | ========================================================================
+2026-12-28 19:54:44 | INFO    | Starting TWO-STAGE HIERARCHICAL pipeline for [ablation_A_code_diff_only] | rows=16000 | features=10 | trials=12
+2026-12-28 19:54:44 | INFO    | [ablation_A_code_diff_only] Class distribution: {'PASS': 10775, 'DETERMINISTIC_FAIL': 2536, 'FLAKY_FAIL': 1554, 'ENV_DRIFT_FAIL': 1135}
+2026-12-28 19:54:44 | INFO    | [ablation_A_code_diff_only] global_chronological 70/15/15 split | Train=11200 | Val=2400 | Test=2400
+2026-12-28 19:55:21 | INFO    | [ablation_A_code_diff_only] Stage-1 LightGBM (25-trial search) | best_val_PR_AUC=0.5831 | best_iter=184 | cfg={'num_leaves': 23, 'max_depth': 4, 'learning_rate': 0.04, 'min_child_samples': 50, 'colsample_bytree': 0.85, 'subsample': 0.95, 'reg_alpha': 1.0, 'reg_lambda': 3.5}
+2026-12-28 19:55:24 | INFO    | [ablation_A_code_diff_only] Stage-1 Ensemble blend | w_LGB=1.00 | w_HGB=0.00 | val_PR_AUC=0.5831 | cal=isotonic
+2026-12-28 19:55:24 | INFO    | [ablation_A_code_diff_only] Stage-2 Failure Specialist | train_failures=3735 | best_iter=136
+2026-12-28 19:55:25 | INFO    | [ablation_A_code_diff_only] Calibration (isotonic) | Val Brier: 0.44918 -> 0.41720 | Test Brier: 0.43831 -> 0.39435
+2026-12-28 19:55:26 | INFO    | [ablation_A_code_diff_only] Holdout Test | failure_PR_AUC=0.5330 | macro_PR_AUC=0.4911 | macro_F1=0.4574 | Brier=0.39435 | det_recall=0.840 | saved=377.63h | FAST=53.2% STD=17.7% FF=29.1%
+2026-12-28 19:55:26 | INFO    | ========================================================================
+2026-12-28 19:55:26 | INFO    | Starting TWO-STAGE HIERARCHICAL pipeline for [ablation_B_history_familiarity_only] | rows=16000 | features=9 | trials=12
+2026-12-28 19:55:26 | INFO    | [ablation_B_history_familiarity_only] Class distribution: {'PASS': 10775, 'DETERMINISTIC_FAIL': 2536, 'FLAKY_FAIL': 1554, 'ENV_DRIFT_FAIL': 1135}
+2026-12-28 19:55:26 | INFO    | [ablation_B_history_familiarity_only] global_chronological 70/15/15 split | Train=11200 | Val=2400 | Test=2400
+2026-12-28 19:56:04 | INFO    | [ablation_B_history_familiarity_only] Stage-1 LightGBM (25-trial search) | best_val_PR_AUC=0.3999 | best_iter=75 | cfg={'num_leaves': 31, 'max_depth': 5, 'learning_rate': 0.05, 'min_child_samples': 25, 'colsample_bytree': 0.65, 'subsample': 0.8, 'reg_alpha': 1.0, 'reg_lambda': 0.5}
+2026-12-28 19:56:11 | INFO    | [ablation_B_history_familiarity_only] Stage-1 Ensemble blend | w_LGB=0.95 | w_HGB=0.05 | val_PR_AUC=0.4000 | cal=isotonic
+2026-12-28 19:56:12 | INFO    | [ablation_B_history_familiarity_only] Stage-2 Failure Specialist | train_failures=3735 | best_iter=117
+2026-12-28 19:56:13 | INFO    | [ablation_B_history_familiarity_only] Calibration (isotonic) | Val Brier: 0.52360 -> 0.48872 | Test Brier: 0.49862 -> 0.45253
+2026-12-28 19:56:16 | INFO    | [ablation_B_history_familiarity_only] Holdout Test | failure_PR_AUC=0.3508 | macro_PR_AUC=0.3497 | macro_F1=0.2312 | Brier=0.45253 | det_recall=0.849 | saved=228.52h | FAST=32.5% STD=43.3% FF=24.1%
+2026-12-28 19:56:16 | INFO    | ========================================================================
+2026-12-28 19:56:16 | INFO    | Starting TWO-STAGE HIERARCHICAL pipeline for [ablation_C_code_plus_history] | rows=16000 | features=19 | trials=12
+2026-12-28 19:56:16 | INFO    | [ablation_C_code_plus_history] Class distribution: {'PASS': 10775, 'DETERMINISTIC_FAIL': 2536, 'FLAKY_FAIL': 1554, 'ENV_DRIFT_FAIL': 1135}
+2026-12-28 19:56:16 | INFO    | [ablation_C_code_plus_history] global_chronological 70/15/15 split | Train=11200 | Val=2400 | Test=2400
+2026-12-28 19:56:58 | INFO    | [ablation_C_code_plus_history] Stage-1 LightGBM (25-trial search) | best_val_PR_AUC=0.5809 | best_iter=304 | cfg={'num_leaves': 15, 'max_depth': 7, 'learning_rate': 0.04, 'min_child_samples': 25, 'colsample_bytree': 0.75, 'subsample': 0.95, 'reg_alpha': 0.0, 'reg_lambda': 3.5}
+2026-12-28 19:57:08 | INFO    | [ablation_C_code_plus_history] Stage-1 Ensemble blend | w_LGB=0.65 | w_HGB=0.35 | val_PR_AUC=0.5820 | cal=isotonic
+2026-12-28 19:57:10 | INFO    | [ablation_C_code_plus_history] Stage-2 Failure Specialist | train_failures=3735 | best_iter=155
+2026-12-28 19:57:10 | INFO    | [ablation_C_code_plus_history] Calibration (isotonic) | Val Brier: 0.43918 -> 0.41203 | Test Brier: 0.42601 -> 0.39156
+2026-12-28 19:57:14 | INFO    | [ablation_C_code_plus_history] Holdout Test | failure_PR_AUC=0.5315 | macro_PR_AUC=0.5040 | macro_F1=0.4753 | Brier=0.39156 | det_recall=0.822 | saved=405.42h | FAST=58.8% STD=13.6% FF=27.6%
+2026-12-28 19:57:14 | INFO    | ========================================================================
+2026-12-28 19:57:14 | INFO    | Starting TWO-STAGE HIERARCHICAL pipeline for [ablation_D_full_45_parameters] | rows=16000 | features=45 | trials=12
+2026-12-28 19:57:14 | INFO    | [ablation_D_full_45_parameters] Class distribution: {'PASS': 10775, 'DETERMINISTIC_FAIL': 2536, 'FLAKY_FAIL': 1554, 'ENV_DRIFT_FAIL': 1135}
+2026-12-28 19:57:14 | INFO    | [ablation_D_full_45_parameters] global_chronological 70/15/15 split | Train=11200 | Val=2400 | Test=2400
+2026-12-28 19:57:59 | INFO    | [ablation_D_full_45_parameters] Stage-1 LightGBM (25-trial search) | best_val_PR_AUC=0.6700 | best_iter=155 | cfg={'num_leaves': 15, 'max_depth': 7, 'learning_rate': 0.04, 'min_child_samples': 25, 'colsample_bytree': 0.65, 'subsample': 0.95, 'reg_alpha': 0.5, 'reg_lambda': 5.0}
+2026-12-28 19:58:18 | INFO    | [ablation_D_full_45_parameters] Stage-1 Ensemble blend | w_LGB=1.00 | w_HGB=0.00 | val_PR_AUC=0.6700 | cal=isotonic
+2026-12-28 19:58:20 | INFO    | [ablation_D_full_45_parameters] Stage-2 Failure Specialist | train_failures=3735 | best_iter=156
+2026-12-28 19:58:20 | INFO    | [ablation_D_full_45_parameters] Calibration (isotonic) | Val Brier: 0.41130 -> 0.38067 | Test Brier: 0.40642 -> 0.36775
+2026-12-28 19:58:24 | INFO    | [ablation_D_full_45_parameters] Holdout Test | failure_PR_AUC=0.5964 | macro_PR_AUC=0.5581 | macro_F1=0.5252 | Brier=0.36775 | det_recall=0.831 | saved=416.70h | FAST=58.9% STD=12.8% FF=28.4%
+2026-12-28 19:58:25 | INFO    | Benchmarks complete -> C:\Users\Bhara\ci-cd-project\reports\benchmark_results.json | C:\Users\Bhara\ci-cd-project\reports\summary.md | C:\Users\Bhara\ci-cd-project\reports\detailed_ml_report.md

@@ -1,0 +1,51 @@
+{
+  "tau_low": 0.21,
+  "tau_high": 0.2569,
+  "alpha": 1.0,
+  "beta": 12.0,
+  "constraints_applied": "det_recall>=0.85, ff=10-30%(True)",
+  "risk_formula": "P(DET) + 0.90*P(ENV) + 0.25*P(FLAKY)",
+  "val_metrics": {
+    "utility": 24876.0,
+    "compute_minutes_saved": 25524.0,
+    "compute_hours_saved": 425.4,
+    "escaped_deterministic_failures": 54.0,
+    "deterministic_recall": 0.8552,
+    "raw_fast_track_deterministic": 83.0,
+    "raw_fast_track_env": 36.0,
+    "pct_fast_track": 58.0,
+    "pct_standard": 12.0,
+    "pct_fail_fast": 30.0
+  },
+  "utility": 24876.0,
+  "dataset": "synthetic_gold_500",
+  "architecture": "two_stage_hierarchical_ensemble",
+  "calibration_method": "isotonic",
+  "blend_weight_lgb": 1.0,
+  "blend_weight_hgb": 0.0,
+  "stage1_best_val_pr_auc": 0.67,
+  "stage1_best_params": {
+    "num_leaves": 15,
+    "max_depth": 7,
+    "learning_rate": 0.04,
+    "min_child_samples": 25,
+    "colsample_bytree": 0.65,
+    "subsample": 0.95,
+    "reg_alpha": 0.5,
+    "reg_lambda": 5.0
+  },
+  "feature_count": 45,
+  "trained_at": "2026-12-28T14:24:00.437162+00:00",
+  "split_meta": {
+    "split_mode": "global_chronological",
+    "train_start": "2026-06-01T08:03:28.779558+00:00",
+    "train_end": "2026-10-07T06:49:52.433491+00:00",
+    "val_start": "2026-10-07T07:12:31.679919+00:00",
+    "val_end": "2026-11-03T18:43:50.998937+00:00",
+    "test_start": "2026-11-03T19:43:55.708083+00:00",
+    "test_end": "2026-12-01T19:53:55.672510+00:00",
+    "n_train": "11200",
+    "n_val": "2400",
+    "n_test": "2400"
+  }
+}

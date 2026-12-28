@@ -1,0 +1,879 @@
+{
+  "generated_at": "2026-12-28T14:28:25.063611+00:00",
+  "feature_count": 45,
+  "dataset_audits": {
+    "synthetic_gold_500": {
+      "label": "Synthetic Gold 500",
+      "total_builds": 16000,
+      "date_min": "2026-06-01T08:03:28.779558+00:00",
+      "date_max": "2026-12-01T19:53:55.672510+00:00",
+      "unique_repos": 6,
+      "unique_authors": 12,
+      "class_counts": {
+        "PASS": 10775,
+        "DETERMINISTIC_FAIL": 2536,
+        "ENV_DRIFT_FAIL": 1135,
+        "FLAKY_FAIL": 1554
+      },
+      "class_pct": {
+        "PASS": 67.34,
+        "DETERMINISTIC_FAIL": 15.85,
+        "ENV_DRIFT_FAIL": 7.09,
+        "FLAKY_FAIL": 9.71
+      },
+      "data_sources": {
+        "synthetic": 16000
+      },
+      "split_meta": {
+        "split_mode": "global_chronological",
+        "train_start": "2026-06-01T08:03:28.779558+00:00",
+        "train_end": "2026-10-07T06:49:52.433491+00:00",
+        "val_start": "2026-10-07T07:12:31.679919+00:00",
+        "val_end": "2026-11-03T18:43:50.998937+00:00",
+        "test_start": "2026-11-03T19:43:55.708083+00:00",
+        "test_end": "2026-12-01T19:53:55.672510+00:00",
+        "n_train": "11200",
+        "n_val": "2400",
+        "n_test": "2400"
+      },
+      "zero_leakage_verified": true
+    },
+    "real_github": {
+      "label": "Real-World GitHub",
+      "total_builds": 1006,
+      "date_min": "2026-07-15T00:19:32+00:00",
+      "date_max": "2026-12-28T13:46:40+00:00",
+      "unique_repos": 5,
+      "unique_authors": 138,
+      "class_counts": {
+        "PASS": 832,
+        "DETERMINISTIC_FAIL": 104,
+        "ENV_DRIFT_FAIL": 7,
+        "FLAKY_FAIL": 63
+      },
+      "class_pct": {
+        "PASS": 82.7,
+        "DETERMINISTIC_FAIL": 10.34,
+        "ENV_DRIFT_FAIL": 0.7,
+        "FLAKY_FAIL": 6.26
+      },
+      "data_sources": {
+        "github_api": 1006
+      },
+      "split_meta": {
+        "split_mode": "per_repo_chronological",
+        "train_start": "2026-07-15T00:19:32+00:00",
+        "train_end": "2026-12-28T03:34:36+00:00",
+        "val_start": "2026-10-07T14:03:01+00:00",
+        "val_end": "2026-12-28T09:33:15+00:00",
+        "test_start": "2026-11-14T00:07:19+00:00",
+        "test_end": "2026-12-28T13:46:40+00:00",
+        "n_train": "702",
+        "n_val": "151",
+        "n_test": "153"
+      },
+      "zero_leakage_verified": true
+    }
+  },
+  "real_github_eval": {
+    "n_test_builds": 153,
+    "thresholds": {
+      "tau_low": 0.0225,
+      "tau_high": 0.0906
+    },
+    "full_suite_baseline": {
+      "compute_hours": 45.9,
+      "det_recall": 1.0,
+      "escaped_failure_rate": 0.0,
+      "mttff_minutes": 7.65
+    },
+    "tiered_policy": {
+      "brier_score": 0.09528,
+      "log_loss": 0.18196,
+      "macro_f1": 0.3196,
+      "failure_pr_auc": 0.3524,
+      "failure_roc_auc": 0.9207,
+      "per_class_pr_auc": {
+        "PASS": 0.996,
+        "DETERMINISTIC_FAIL": 0.1111,
+        "ENV_DRIFT_FAIL": 0.0,
+        "FLAKY_FAIL": 0.2842
+      },
+      "macro_pr_auc": 0.3478,
+      "fail_catch_precision": 0.2,
+      "deterministic_recall": 1.0,
+      "escaped_failure_rate": 0.0,
+      "compute_hours_saved": 25.15,
+      "compute_pct_saved": 54.79,
+      "mttff_minutes": 4.5,
+      "mttff_reduction_pct": 41.16,
+      "tia_top5_hit_rate": 1.0,
+      "pct_fast_track": 66.67,
+      "pct_standard": 20.26,
+      "pct_fail_fast": 13.07,
+      "utility": 1509.0,
+      "false_positive_fail_fast_count": 16,
+      "false_negative_fast_track_det_count": 0
+    }
+  },
+  "synthetic_gold_eval": {
+    "n_test_builds": 2400,
+    "thresholds": {
+      "tau_low": 0.21,
+      "tau_high": 0.2569
+    },
+    "full_suite_baseline": {
+      "compute_hours": 720.0,
+      "det_recall": 1.0,
+      "escaped_failure_rate": 0.0,
+      "mttff_minutes": 11.33
+    },
+    "tiered_policy": {
+      "brier_score": 0.36775,
+      "log_loss": 0.6909,
+      "macro_f1": 0.5252,
+      "failure_pr_auc": 0.5964,
+      "failure_roc_auc": 0.7765,
+      "per_class_pr_auc": {
+        "PASS": 0.8747,
+        "DETERMINISTIC_FAIL": 0.4529,
+        "ENV_DRIFT_FAIL": 0.5605,
+        "FLAKY_FAIL": 0.3444
+      },
+      "macro_pr_auc": 0.5581,
+      "fail_catch_precision": 0.5419,
+      "deterministic_recall": 0.8309,
+      "escaped_failure_rate": 0.1691,
+      "compute_hours_saved": 416.7,
+      "compute_pct_saved": 57.88,
+      "mttff_minutes": 6.83,
+      "mttff_reduction_pct": 39.71,
+      "tia_top5_hit_rate": 0.6586,
+      "pct_fast_track": 58.88,
+      "pct_standard": 12.75,
+      "pct_fail_fast": 28.38,
+      "utility": 24318.0,
+      "false_positive_fail_fast_count": 312,
+      "false_negative_fast_track_det_count": 88
+    }
+  },
+  "ablation_4_group": {
+    "A_code_diff_only": {
+      "feature_count": 10,
+      "failure_pr_auc": 0.533,
+      "macro_pr_auc": 0.4911,
+      "macro_f1": 0.4574,
+      "brier_score": 0.39435,
+      "utility": 22010.0,
+      "compute_hours_saved": 377.6333,
+      "escaped_det_failures": 54.0
+    },
+    "B_history_familiarity_only": {
+      "feature_count": 9,
+      "failure_pr_auc": 0.3508,
+      "macro_pr_auc": 0.3497,
+      "macro_f1": 0.2312,
+      "brier_score": 0.45253,
+      "utility": 13099.0,
+      "compute_hours_saved": 228.5167,
+      "escaped_det_failures": 51.0
+    },
+    "C_code_plus_history": {
+      "feature_count": 19,
+      "failure_pr_auc": 0.5315,
+      "macro_pr_auc": 0.504,
+      "macro_f1": 0.4753,
+      "brier_score": 0.39156,
+      "utility": 23605.0,
+      "compute_hours_saved": 405.4167,
+      "escaped_det_failures": 60.0
+    },
+    "D_full_45_parameters": {
+      "feature_count": 45,
+      "failure_pr_auc": 0.5964,
+      "macro_pr_auc": 0.5581,
+      "macro_f1": 0.5252,
+      "brier_score": 0.36775,
+      "utility": 24318.0,
+      "compute_hours_saved": 416.7,
+      "escaped_det_failures": 57.0
+    }
+  },
+  "stress_slices": {
+    "S1_cold_start_onboarding": {
+      "n_builds": 400,
+      "nan_count": 0,
+      "failure_pr_auc": 0.6076,
+      "brier_score": 0.36928,
+      "pct_fast_track": 67.5,
+      "escaped_det_failures": 15,
+      "status": "PASS"
+    },
+    "S2_flaky_test_storm_30pct": {
+      "n_builds": 2400,
+      "injected_flaky_rate_pct": 29.04,
+      "flaky_pr_auc": 0.6041,
+      "flaky_false_fail_fast_rate_pct": 40.46,
+      "brier_score": 0.49667,
+      "status": "PASS"
+    },
+    "S3_silent_dependency_bumps": {
+      "n_builds": 210,
+      "env_drift_count": 102,
+      "env_drift_pr_auc": 0.7392,
+      "env_drift_protected_rate_pct": 93.14,
+      "brier_score": 0.41926,
+      "status": "PASS"
+    }
+  },
+  "calibration_summary": {
+    "synthetic": {
+      "method": "isotonic",
+      "blend_weight_lgb": 1.0,
+      "raw_test_brier": 0.40642,
+      "cal_test_brier": 0.36775
+    },
+    "real": {
+      "method": "temperature",
+      "blend_weight_lgb": 0.8,
+      "raw_test_brier": 0.0942,
+      "cal_test_brier": 0.09528
+    }
+  },
+  "top_15_features": [
+    {
+      "feature": "linked_test_avg_duration_sec",
+      "gain": 14981.4956,
+      "gain_pct": 22.118,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "concurrency_keyword_delta",
+      "gain": 7264.3251,
+      "gain_pct": 10.725,
+      "group": "code_ast"
+    },
+    {
+      "feature": "cross_package_coupling_count",
+      "gain": 5017.9568,
+      "gain_pct": 7.408,
+      "group": "code_ast"
+    },
+    {
+      "feature": "semver_major_jump_count",
+      "gain": 4826.7795,
+      "gain_pct": 7.126,
+      "group": "dep_env"
+    },
+    {
+      "feature": "churn",
+      "gain": 4356.2222,
+      "gain_pct": 6.431,
+      "group": "code_ast"
+    },
+    {
+      "feature": "touched_module_flaky_cluster_density",
+      "gain": 2585.3968,
+      "gain_pct": 3.817,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "time_since_last_green_build_hours",
+      "gain": 2211.329,
+      "gain_pct": 3.265,
+      "group": "history_author"
+    },
+    {
+      "feature": "transitive_dependency_count_delta",
+      "gain": 1589.4166,
+      "gain_pct": 2.347,
+      "group": "dep_env"
+    },
+    {
+      "feature": "public_api_or_schema_touched",
+      "gain": 1498.742,
+      "gain_pct": 2.213,
+      "group": "code_ast"
+    },
+    {
+      "feature": "test_to_code_edit_ratio",
+      "gain": 1452.8301,
+      "gain_pct": 2.145,
+      "group": "code_ast"
+    },
+    {
+      "feature": "pr_commit_burst_rate",
+      "gain": 1198.0544,
+      "gain_pct": 1.769,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "is_friday_evening_or_late_night",
+      "gain": 1147.656,
+      "gain_pct": 1.694,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "pinned_vs_floating_version_ratio",
+      "gain": 1092.6436,
+      "gain_pct": 1.613,
+      "group": "dep_env"
+    },
+    {
+      "feature": "max_single_file_churn",
+      "gain": 1036.1653,
+      "gain_pct": 1.53,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_shannon_entropy",
+      "gain": 996.7792,
+      "gain_pct": 1.472,
+      "group": "code_ast"
+    }
+  ],
+  "all_features": [
+    {
+      "feature": "linked_test_avg_duration_sec",
+      "gain": 14981.4956,
+      "gain_pct": 22.118,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "concurrency_keyword_delta",
+      "gain": 7264.3251,
+      "gain_pct": 10.725,
+      "group": "code_ast"
+    },
+    {
+      "feature": "cross_package_coupling_count",
+      "gain": 5017.9568,
+      "gain_pct": 7.408,
+      "group": "code_ast"
+    },
+    {
+      "feature": "semver_major_jump_count",
+      "gain": 4826.7795,
+      "gain_pct": 7.126,
+      "group": "dep_env"
+    },
+    {
+      "feature": "churn",
+      "gain": 4356.2222,
+      "gain_pct": 6.431,
+      "group": "code_ast"
+    },
+    {
+      "feature": "touched_module_flaky_cluster_density",
+      "gain": 2585.3968,
+      "gain_pct": 3.817,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "time_since_last_green_build_hours",
+      "gain": 2211.329,
+      "gain_pct": 3.265,
+      "group": "history_author"
+    },
+    {
+      "feature": "transitive_dependency_count_delta",
+      "gain": 1589.4166,
+      "gain_pct": 2.347,
+      "group": "dep_env"
+    },
+    {
+      "feature": "public_api_or_schema_touched",
+      "gain": 1498.742,
+      "gain_pct": 2.213,
+      "group": "code_ast"
+    },
+    {
+      "feature": "test_to_code_edit_ratio",
+      "gain": 1452.8301,
+      "gain_pct": 2.145,
+      "group": "code_ast"
+    },
+    {
+      "feature": "pr_commit_burst_rate",
+      "gain": 1198.0544,
+      "gain_pct": 1.769,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "is_friday_evening_or_late_night",
+      "gain": 1147.656,
+      "gain_pct": 1.694,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "pinned_vs_floating_version_ratio",
+      "gain": 1092.6436,
+      "gain_pct": 1.613,
+      "group": "dep_env"
+    },
+    {
+      "feature": "max_single_file_churn",
+      "gain": 1036.1653,
+      "gain_pct": 1.53,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_shannon_entropy",
+      "gain": 996.7792,
+      "gain_pct": 1.472,
+      "group": "code_ast"
+    },
+    {
+      "feature": "recent_test_flakiness_trend_7d_vs_30d",
+      "gain": 879.4651,
+      "gain_pct": 1.298,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "file_rolling_7d_fail_rate",
+      "gain": 876.8221,
+      "gain_pct": 1.294,
+      "group": "history_author"
+    },
+    {
+      "feature": "flaky_vs_deterministic_ratio",
+      "gain": 857.2423,
+      "gain_pct": 1.266,
+      "group": "interactions"
+    },
+    {
+      "feature": "smoothed_hour_bucket_fail_rate",
+      "gain": 856.6264,
+      "gain_pct": 1.265,
+      "group": "bayesian_encodings"
+    },
+    {
+      "feature": "reviewer_approval_count",
+      "gain": 845.4003,
+      "gain_pct": 1.248,
+      "group": "history_author"
+    },
+    {
+      "feature": "branch_commits_behind_main",
+      "gain": 836.9832,
+      "gain_pct": 1.236,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "smoothed_repo_dir_fail_rate",
+      "gain": 827.9174,
+      "gain_pct": 1.222,
+      "group": "bayesian_encodings"
+    },
+    {
+      "feature": "churn_per_touched_file",
+      "gain": 751.5899,
+      "gain_pct": 1.11,
+      "group": "interactions"
+    },
+    {
+      "feature": "unreviewed_high_entropy_risk",
+      "gain": 700.3097,
+      "gain_pct": 1.034,
+      "group": "interactions"
+    },
+    {
+      "feature": "deleted_to_added_ratio",
+      "gain": 664.4921,
+      "gain_pct": 0.981,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_rolling_24h_fail_rate",
+      "gain": 645.1387,
+      "gain_pct": 0.952,
+      "group": "history_author"
+    },
+    {
+      "feature": "serialization_or_query_diff_flag",
+      "gain": 612.8811,
+      "gain_pct": 0.905,
+      "group": "code_ast"
+    },
+    {
+      "feature": "recent_to_baseline_fail_spike",
+      "gain": 608.728,
+      "gain_pct": 0.899,
+      "group": "interactions"
+    },
+    {
+      "feature": "env_or_config_schema_changed",
+      "gain": 595.8393,
+      "gain_pct": 0.88,
+      "group": "dep_env"
+    },
+    {
+      "feature": "smoothed_author_ext_fail_rate",
+      "gain": 588.0487,
+      "gain_pct": 0.868,
+      "group": "bayesian_encodings"
+    },
+    {
+      "feature": "file_rolling_30d_fail_rate",
+      "gain": 584.8844,
+      "gain_pct": 0.863,
+      "group": "history_author"
+    },
+    {
+      "feature": "module_flaky_flip_rate",
+      "gain": 550.7561,
+      "gain_pct": 0.813,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "author_overall_fail_rate",
+      "gain": 548.8889,
+      "gain_pct": 0.81,
+      "group": "history_author"
+    },
+    {
+      "feature": "env_drift_x_no_tests",
+      "gain": 519.4249,
+      "gain_pct": 0.767,
+      "group": "interactions"
+    },
+    {
+      "feature": "consecutive_red_builds_on_branch",
+      "gain": 498.0346,
+      "gain_pct": 0.735,
+      "group": "history_author"
+    },
+    {
+      "feature": "author_file_familiarity_score",
+      "gain": 486.4544,
+      "gain_pct": 0.718,
+      "group": "history_author"
+    },
+    {
+      "feature": "error_handling_block_delta",
+      "gain": 468.9974,
+      "gain_pct": 0.692,
+      "group": "code_ast"
+    },
+    {
+      "feature": "unfamiliar_author_high_churn_risk",
+      "gain": 382.4177,
+      "gain_pct": 0.565,
+      "group": "interactions"
+    },
+    {
+      "feature": "author_consecutive_failures",
+      "gain": 345.2492,
+      "gain_pct": 0.51,
+      "group": "history_author"
+    },
+    {
+      "feature": "dockerfile_or_base_image_changed",
+      "gain": 329.4081,
+      "gain_pct": 0.486,
+      "group": "dep_env"
+    },
+    {
+      "feature": "co_change_violation_score",
+      "gain": 314.0648,
+      "gain_pct": 0.464,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "build_script_or_compiler_flag_changed",
+      "gain": 177.8413,
+      "gain_pct": 0.263,
+      "group": "dep_env"
+    },
+    {
+      "feature": "container_layer_or_entrypoint_modified",
+      "gain": 78.8819,
+      "gain_pct": 0.116,
+      "group": "dep_env"
+    },
+    {
+      "feature": "lockfile_only_change_flag",
+      "gain": 39.1132,
+      "gain_pct": 0.058,
+      "group": "dep_env"
+    },
+    {
+      "feature": "ci_workflow_yaml_modified",
+      "gain": 6.8043,
+      "gain_pct": 0.01,
+      "group": "dep_env"
+    }
+  ],
+  "all_36_features": [
+    {
+      "feature": "linked_test_avg_duration_sec",
+      "gain": 14981.4956,
+      "gain_pct": 22.118,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "concurrency_keyword_delta",
+      "gain": 7264.3251,
+      "gain_pct": 10.725,
+      "group": "code_ast"
+    },
+    {
+      "feature": "cross_package_coupling_count",
+      "gain": 5017.9568,
+      "gain_pct": 7.408,
+      "group": "code_ast"
+    },
+    {
+      "feature": "semver_major_jump_count",
+      "gain": 4826.7795,
+      "gain_pct": 7.126,
+      "group": "dep_env"
+    },
+    {
+      "feature": "churn",
+      "gain": 4356.2222,
+      "gain_pct": 6.431,
+      "group": "code_ast"
+    },
+    {
+      "feature": "touched_module_flaky_cluster_density",
+      "gain": 2585.3968,
+      "gain_pct": 3.817,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "time_since_last_green_build_hours",
+      "gain": 2211.329,
+      "gain_pct": 3.265,
+      "group": "history_author"
+    },
+    {
+      "feature": "transitive_dependency_count_delta",
+      "gain": 1589.4166,
+      "gain_pct": 2.347,
+      "group": "dep_env"
+    },
+    {
+      "feature": "public_api_or_schema_touched",
+      "gain": 1498.742,
+      "gain_pct": 2.213,
+      "group": "code_ast"
+    },
+    {
+      "feature": "test_to_code_edit_ratio",
+      "gain": 1452.8301,
+      "gain_pct": 2.145,
+      "group": "code_ast"
+    },
+    {
+      "feature": "pr_commit_burst_rate",
+      "gain": 1198.0544,
+      "gain_pct": 1.769,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "is_friday_evening_or_late_night",
+      "gain": 1147.656,
+      "gain_pct": 1.694,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "pinned_vs_floating_version_ratio",
+      "gain": 1092.6436,
+      "gain_pct": 1.613,
+      "group": "dep_env"
+    },
+    {
+      "feature": "max_single_file_churn",
+      "gain": 1036.1653,
+      "gain_pct": 1.53,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_shannon_entropy",
+      "gain": 996.7792,
+      "gain_pct": 1.472,
+      "group": "code_ast"
+    },
+    {
+      "feature": "recent_test_flakiness_trend_7d_vs_30d",
+      "gain": 879.4651,
+      "gain_pct": 1.298,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "file_rolling_7d_fail_rate",
+      "gain": 876.8221,
+      "gain_pct": 1.294,
+      "group": "history_author"
+    },
+    {
+      "feature": "flaky_vs_deterministic_ratio",
+      "gain": 857.2423,
+      "gain_pct": 1.266,
+      "group": "interactions"
+    },
+    {
+      "feature": "smoothed_hour_bucket_fail_rate",
+      "gain": 856.6264,
+      "gain_pct": 1.265,
+      "group": "bayesian_encodings"
+    },
+    {
+      "feature": "reviewer_approval_count",
+      "gain": 845.4003,
+      "gain_pct": 1.248,
+      "group": "history_author"
+    },
+    {
+      "feature": "branch_commits_behind_main",
+      "gain": 836.9832,
+      "gain_pct": 1.236,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "smoothed_repo_dir_fail_rate",
+      "gain": 827.9174,
+      "gain_pct": 1.222,
+      "group": "bayesian_encodings"
+    },
+    {
+      "feature": "churn_per_touched_file",
+      "gain": 751.5899,
+      "gain_pct": 1.11,
+      "group": "interactions"
+    },
+    {
+      "feature": "unreviewed_high_entropy_risk",
+      "gain": 700.3097,
+      "gain_pct": 1.034,
+      "group": "interactions"
+    },
+    {
+      "feature": "deleted_to_added_ratio",
+      "gain": 664.4921,
+      "gain_pct": 0.981,
+      "group": "code_ast"
+    },
+    {
+      "feature": "file_rolling_24h_fail_rate",
+      "gain": 645.1387,
+      "gain_pct": 0.952,
+      "group": "history_author"
+    },
+    {
+      "feature": "serialization_or_query_diff_flag",
+      "gain": 612.8811,
+      "gain_pct": 0.905,
+      "group": "code_ast"
+    },
+    {
+      "feature": "recent_to_baseline_fail_spike",
+      "gain": 608.728,
+      "gain_pct": 0.899,
+      "group": "interactions"
+    },
+    {
+      "feature": "env_or_config_schema_changed",
+      "gain": 595.8393,
+      "gain_pct": 0.88,
+      "group": "dep_env"
+    },
+    {
+      "feature": "smoothed_author_ext_fail_rate",
+      "gain": 588.0487,
+      "gain_pct": 0.868,
+      "group": "bayesian_encodings"
+    },
+    {
+      "feature": "file_rolling_30d_fail_rate",
+      "gain": 584.8844,
+      "gain_pct": 0.863,
+      "group": "history_author"
+    },
+    {
+      "feature": "module_flaky_flip_rate",
+      "gain": 550.7561,
+      "gain_pct": 0.813,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "author_overall_fail_rate",
+      "gain": 548.8889,
+      "gain_pct": 0.81,
+      "group": "history_author"
+    },
+    {
+      "feature": "env_drift_x_no_tests",
+      "gain": 519.4249,
+      "gain_pct": 0.767,
+      "group": "interactions"
+    },
+    {
+      "feature": "consecutive_red_builds_on_branch",
+      "gain": 498.0346,
+      "gain_pct": 0.735,
+      "group": "history_author"
+    },
+    {
+      "feature": "author_file_familiarity_score",
+      "gain": 486.4544,
+      "gain_pct": 0.718,
+      "group": "history_author"
+    },
+    {
+      "feature": "error_handling_block_delta",
+      "gain": 468.9974,
+      "gain_pct": 0.692,
+      "group": "code_ast"
+    },
+    {
+      "feature": "unfamiliar_author_high_churn_risk",
+      "gain": 382.4177,
+      "gain_pct": 0.565,
+      "group": "interactions"
+    },
+    {
+      "feature": "author_consecutive_failures",
+      "gain": 345.2492,
+      "gain_pct": 0.51,
+      "group": "history_author"
+    },
+    {
+      "feature": "dockerfile_or_base_image_changed",
+      "gain": 329.4081,
+      "gain_pct": 0.486,
+      "group": "dep_env"
+    },
+    {
+      "feature": "co_change_violation_score",
+      "gain": 314.0648,
+      "gain_pct": 0.464,
+      "group": "temporal_topology"
+    },
+    {
+      "feature": "build_script_or_compiler_flag_changed",
+      "gain": 177.8413,
+      "gain_pct": 0.263,
+      "group": "dep_env"
+    },
+    {
+      "feature": "container_layer_or_entrypoint_modified",
+      "gain": 78.8819,
+      "gain_pct": 0.116,
+      "group": "dep_env"
+    },
+    {
+      "feature": "lockfile_only_change_flag",
+      "gain": 39.1132,
+      "gain_pct": 0.058,
+      "group": "dep_env"
+    },
+    {
+      "feature": "ci_workflow_yaml_modified",
+      "gain": 6.8043,
+      "gain_pct": 0.01,
+      "group": "dep_env"
+    }
+  ]
+}
