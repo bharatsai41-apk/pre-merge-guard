@@ -32,6 +32,7 @@ def _resolve_default_db_path() -> Path:
 
 
 SAAS_DB_PATH = _resolve_default_db_path()
+DEFAULT_PUBLIC_URL = os.getenv("PUBLIC_BASE_URL", "https://pre-merge-guard.onrender.com").strip().rstrip("/")
 
 MODEL_PATH = ARTIFACTS_DIR / "model.txt"
 STAGE1_MODEL_PATH = ARTIFACTS_DIR / "stage1_lgb.txt"

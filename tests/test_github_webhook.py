@@ -209,6 +209,8 @@ def test_generated_and_repo_workflow_use_workflow_dispatch(tmp_path: Path, monke
     assert "POST /predict" not in repo_wf
     assert "refs/pull/" in wf
     assert "run_url" in wf
+    assert "https://pre-merge-guard.onrender.com" in wf
+    assert "https://pre-merge-guard.onrender.com" in repo_wf
 
 
 def test_webhook_returns_422_without_pat_and_does_not_mark_active(tmp_path: Path, monkeypatch) -> None:

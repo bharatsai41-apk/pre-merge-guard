@@ -27,6 +27,7 @@ from src.config import (
     BENCHMARK_RESULTS_PATH,
     CALIBRATOR_PATH,
     CLASSES,
+    DEFAULT_PUBLIC_URL,
     FAIL_FAST_TIA_MINUTES,
     FAST_TRACK_MINUTES,
     HGB_MODEL_PATH,
@@ -240,7 +241,7 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
 
 # Zero-runner pre-build architecture:
 # Configure a GitHub pull_request webhook pointing to:
-#   POST <PREDICTOR_URL>/webhooks/github
+#   POST {DEFAULT_PUBLIC_URL}/webhooks/github
 # PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
 # runner starts, posts a commit status check, and dispatches this workflow
 # with the chosen routing_tier, recommended_tests, prediction_id, pr_number, and pr_sha.
@@ -321,7 +322,7 @@ jobs:
       - name: Report outcome & update PR commit status
         if: always()
         env:
-          PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || 'http://localhost:7860' }}}}
+          PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || '{DEFAULT_PUBLIC_URL}' }}}}
           CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
           RUN_URL: ${{{{ github.server_url }}}}/${{{{ github.repository }}}}/actions/runs/${{{{ github.run_id }}}}
         run: |

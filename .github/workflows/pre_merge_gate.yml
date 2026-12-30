@@ -108,7 +108,7 @@ jobs:
       - name: Post feedback telemetry & update PR commit status
         if: always()
         env:
-          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'http://localhost:7860' }}
+          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'https://pre-merge-guard.onrender.com' }}
           PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |

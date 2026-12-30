@@ -220,10 +220,10 @@ class SaaSStore:
                 self.backend_mode = "sqlite"
 
         if not self.storage_durable:
-            # Mark durable if using a mounted persistent volume (/data) or local non-container run
-            on_hf_space = bool(os.getenv("SPACE_ID") or os.getenv("SPACE_HOST"))
+            # Mark durable if using a mounted persistent volume (/data) or local non-ephemeral run
+            on_ephemeral_host = bool(os.getenv("SPACE_ID") or os.getenv("SPACE_HOST") or os.getenv("RENDER"))
             on_persistent_vol = str(self.db_path).replace("\\", "/").startswith("/data/")
-            self.storage_durable = on_persistent_vol or not on_hf_space
+            self.storage_durable = on_persistent_vol or not on_ephemeral_host
 
         self._init_sqlite()
         self._hydrate_repos_from_redis()
