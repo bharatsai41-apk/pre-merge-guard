@@ -101,8 +101,65 @@ def decrypt_user_token(encoded: str | None, key: bytes) -> str | None:
         return None
 
 
+class _UpstashRestRedisClient:
+    """Lightweight Upstash Redis REST adapter (supports https://...upstash.io + REST token)."""
+
+    def __init__(self, rest_url: str, rest_token: str, timeout: float = 5.0) -> None:
+        self.rest_url = rest_url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {rest_token.strip()}"}
+        self.timeout = timeout
+
+    def _cmd(self, *args: Any) -> Any:
+        import requests as _req
+
+        resp = _req.post(
+            self.rest_url,
+            headers=self.headers,
+            json=[str(a) for a in args],
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(str(data["error"]))
+        return data.get("result") if isinstance(data, dict) else None
+
+    def ping(self) -> bool:
+        return self._cmd("PING") == "PONG"
+
+    def get(self, key: str) -> str | None:
+        val = self._cmd("GET", key)
+        return str(val) if val is not None else None
+
+    def set(self, key: str, value: str) -> None:
+        self._cmd("SET", key, value)
+
+    def lpush(self, key: str, value: str) -> None:
+        self._cmd("LPUSH", key, value)
+
+    def ltrim(self, key: str, start: int, stop: int) -> None:
+        self._cmd("LTRIM", key, start, stop)
+
+    def hset(self, name: str, key: str, value: str) -> None:
+        self._cmd("HSET", name, key, value)
+
+    def hdel(self, name: str, key: str) -> None:
+        self._cmd("HDEL", name, key)
+
+    def hgetall(self, name: str) -> dict[str, str]:
+        raw = self._cmd("HGETALL", name)
+        if isinstance(raw, dict):
+            return {str(k): str(v) for k, v in raw.items()}
+        if isinstance(raw, list):
+            out: dict[str, str] = {}
+            for i in range(0, len(raw) - 1, 2):
+                out[str(raw[i])] = str(raw[i + 1])
+            return out
+        return {}
+
+
 class SaaSStore:
-    """Multi-tenant store supporting Upstash Redis (via UPSTASH_REDIS_URL) and SQLite fallback."""
+    """Multi-tenant store supporting Upstash Redis (TCP or REST) and durable SQLite fallback."""
 
     def __init__(
         self,
@@ -114,8 +171,11 @@ class SaaSStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.redis_url = (redis_url if redis_url is not None else os.getenv("UPSTASH_REDIS_URL", "")).strip()
+        self.redis_rest_url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+        self.redis_rest_token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
         self.redis_client: Any = None
         self.backend_mode = "sqlite"
+        self.storage_durable = False
         self._token_key: bytes = _load_or_create_token_key(self.db_path)
         # Fast in-memory heatmap index: (tenant_id, repo_slug) -> {(file_path, bucket): entry}
         self._heatmap_cache: dict[tuple[str, str], dict[tuple[str, int], dict[str, Any]]] = {}
@@ -123,7 +183,28 @@ class SaaSStore:
         self._verified_repos_cache: set[tuple[str, str]] = set()
         self._workspace_cache: dict[str, dict[str, Any]] = {}
 
-        if self.redis_url:
+        # Prefer Upstash REST if configured, or if UPSTASH_REDIS_URL was pasted as https://
+        if self.redis_rest_url and self.redis_rest_token:
+            try:
+                client = _UpstashRestRedisClient(self.redis_rest_url, self.redis_rest_token)
+                client.ping()
+                self.redis_client = client
+                self.backend_mode = "upstash_redis_rest"
+                self.storage_durable = True
+                logger.info("SaaSStore connected to Upstash Redis REST backend.")
+            except Exception as exc:
+                logger.warning("Upstash Redis REST unavailable (%s); falling back to SQLite at %s", exc, self.db_path)
+        elif self.redis_url.startswith(("https://", "http://")) and self.redis_rest_token:
+            try:
+                client = _UpstashRestRedisClient(self.redis_url, self.redis_rest_token)
+                client.ping()
+                self.redis_client = client
+                self.backend_mode = "upstash_redis_rest"
+                self.storage_durable = True
+                logger.info("SaaSStore connected to Upstash Redis REST backend via UPSTASH_REDIS_URL.")
+            except Exception as exc:
+                logger.warning("Upstash Redis REST unavailable (%s); falling back to SQLite at %s", exc, self.db_path)
+        elif self.redis_url:
             try:
                 import redis  # type: ignore
 
@@ -131,11 +212,18 @@ class SaaSStore:
                 client.ping()
                 self.redis_client = client
                 self.backend_mode = "upstash_redis"
-                logger.info("SaaSStore connected to Upstash Redis backend.")
+                self.storage_durable = True
+                logger.info("SaaSStore connected to Upstash Redis TCP backend.")
             except Exception as exc:
                 logger.warning("Upstash Redis unavailable (%s); falling back to SQLite at %s", exc, self.db_path)
                 self.redis_client = None
                 self.backend_mode = "sqlite"
+
+        if not self.storage_durable:
+            # Mark durable if using a mounted persistent volume (/data) or local non-container run
+            on_hf_space = bool(os.getenv("SPACE_ID") or os.getenv("SPACE_HOST"))
+            on_persistent_vol = str(self.db_path).replace("\\", "/").startswith("/data/")
+            self.storage_durable = on_persistent_vol or not on_hf_space
 
         self._init_sqlite()
         self._hydrate_repos_from_redis()
@@ -147,6 +235,9 @@ class SaaSStore:
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
         try:
             yield conn
             conn.commit()
@@ -301,14 +392,23 @@ class SaaSStore:
             logger.warning("Failed to delete repo from Redis: %s", exc)
 
     def _hydrate_repos_from_redis(self) -> None:
-        """Restore persisted connected repositories from Upstash Redis across container restarts."""
+        """Restore persisted connected repositories from Upstash Redis across refreshes/restarts."""
         if self.redis_client is None:
             return
         try:
             all_rows = self.redis_client.hgetall("pmg:connected_repos") or {}
-            if not all_rows:
-                return
             with self._conn() as conn:
+                if not all_rows:
+                    return
+                remote_ids = set(all_rows.keys())
+                local_ids = {
+                    str(r["repo_id"])
+                    for r in conn.execute("SELECT repo_id FROM connected_repos").fetchall()
+                }
+                # Only remove stale demo-excluded rows deleted remotely (never touch seeded demo row)
+                for stale_id in local_ids - remote_ids:
+                    if stale_id != "repo_demo_payments":
+                        conn.execute("DELETE FROM connected_repos WHERE repo_id = ?", (stale_id,))
                 for raw_json in all_rows.values():
                     d = json.loads(raw_json)
                     conn.execute(
@@ -614,6 +714,8 @@ class SaaSStore:
         return decrypt_user_token(str(row["github_token_enc"]), self._token_key)
 
     def list_connected_repos(self, tenant_id: str) -> list[dict[str, Any]]:
+        if self.redis_client is not None:
+            self._hydrate_repos_from_redis()
         if self.get_workspace(tenant_id) is None:
             raise KeyError(f"Workspace '{tenant_id}' not found")
         with self._conn() as conn:
@@ -624,6 +726,8 @@ class SaaSStore:
         return [self._repo_row_to_dict(r) for r in rows]
 
     def get_connected_repo(self, tenant_id: str, repo_id: str) -> dict[str, Any] | None:
+        if self.redis_client is not None:
+            self._hydrate_repos_from_redis()
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_id = ?",
@@ -633,6 +737,8 @@ class SaaSStore:
 
     def find_connected_repo_by_slug(self, repo_slug: str) -> dict[str, Any] | None:
         """Look up a connected repository by ``owner/repo`` (case-insensitive) for webhook routing."""
+        if self.redis_client is not None:
+            self._hydrate_repos_from_redis()
         slug = repo_slug.strip().strip("/")
         if not slug:
             return None

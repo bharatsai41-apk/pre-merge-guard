@@ -382,6 +382,7 @@ def health_check() -> dict[str, Any]:
         "model_loaded": runtime.booster is not None,
         "calibrator_loaded": runtime.calibrator is not None,
         "storage_backend": runtime.store.backend_mode,
+        "storage_durable": runtime.store.storage_durable,
         "feature_count": len(ALL_FEATURES),
         "default_thresholds": {
             "tau_low": runtime.thresholds.get("tau_low", 0.22),
@@ -508,7 +509,12 @@ def list_repositories(tenant_id: str):
     try:
         repos = runtime.store.list_connected_repos(tenant_id=tenant_id)
         return JSONResponse(
-            content={"tenant_id": tenant_id, "repos": repos},
+            content={
+                "tenant_id": tenant_id,
+                "repos": repos,
+                "backend_mode": runtime.store.backend_mode,
+                "storage_durable": runtime.store.storage_durable,
+            },
             headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
     except KeyError as exc:

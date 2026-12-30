@@ -188,9 +188,13 @@
 
           <div class="card reveal">
             <div class="card-header">
-              <h2 class="card-title">Connected Repositories</h2>
-              <span class="card-sub">Status flips to <code class="mono">WEBHOOK_ACTIVE</code> automatically on first live PR ping</span>
+              <div>
+                <h2 class="card-title">Connected Repositories</h2>
+                <span class="card-sub">Status flips to <code class="mono">WEBHOOK_ACTIVE</code> automatically on first live PR ping</span>
+              </div>
+              <span id="repoStorageBadge" class="badge badge-zinc mono">Storage: checking</span>
             </div>
+            <div id="repoPersistenceNotice" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);font-size:12px;line-height:1.45;color:var(--text-primary);"></div>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -406,6 +410,6 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2.2"></script>
 </body>
 </html>

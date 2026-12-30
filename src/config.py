@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -14,7 +15,23 @@ STATIC_DIR = BASE_DIR / "static"
 
 SYNTHETIC_CSV_PATH = DATA_DIR / "synthetic_builds.csv"
 REAL_GITHUB_CSV_PATH = DATA_DIR / "real_github_builds.csv"
-SAAS_DB_PATH = DATA_DIR / "saas.db"
+
+
+def _resolve_default_db_path() -> Path:
+    """Prefer explicit PREMERGE_DB_PATH or writable /data volume (HF Spaces persistent storage)."""
+    explicit = os.getenv("PREMERGE_DB_PATH", "").strip()
+    if explicit:
+        return Path(explicit)
+    persistent_dir = Path("/data")
+    try:
+        if persistent_dir.is_dir() and os.access(persistent_dir, os.W_OK):
+            return persistent_dir / "saas.db"
+    except OSError:
+        pass
+    return DATA_DIR / "saas.db"
+
+
+SAAS_DB_PATH = _resolve_default_db_path()
 
 MODEL_PATH = ARTIFACTS_DIR / "model.txt"
 STAGE1_MODEL_PATH = ARTIFACTS_DIR / "stage1_lgb.txt"

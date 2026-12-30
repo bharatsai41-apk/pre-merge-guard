@@ -396,3 +396,46 @@ def test_connected_repos_persist_and_hydrate_from_redis_across_restart(tmp_path:
     store3.redis_client = fake_redis
     store3._hydrate_repos_from_redis()
     assert all(r["repo_slug"] != "alice/fork-repo" for r in store3.list_connected_repos("demo-workspace"))
+
+
+def test_read_through_redis_refresh_keeps_repos_across_workers(tmp_path: Path) -> None:
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.hashes: dict[str, dict[str, str]] = {}
+
+        def hset(self, name: str, key: str, value: str) -> None:
+            self.hashes.setdefault(name, {})[key] = value
+
+        def hdel(self, name: str, key: str) -> None:
+            self.hashes.get(name, {}).pop(key, None)
+
+        def hgetall(self, name: str) -> dict[str, str]:
+            return dict(self.hashes.get(name, {}))
+
+    shared_redis = _FakeRedis()
+    worker_a = SaaSStore(db_path=tmp_path / "worker_a.db", redis_url="", seed_demo=True)
+    worker_b = SaaSStore(db_path=tmp_path / "worker_b.db", redis_url="", seed_demo=True)
+    worker_a.redis_client = shared_redis
+    worker_b.redis_client = shared_redis
+
+    # Repo added on worker_a AFTER worker_b already started
+    worker_a.create_connected_repo(
+        tenant_id="demo-workspace",
+        repo_slug="team/always-visible",
+        test_runner="pytest",
+        github_token="ghp_worker_sync_test",
+    )
+
+    # Refresh hitting worker_b must immediately see the repo via read-through Redis sync
+    repos_b = worker_b.list_connected_repos("demo-workspace")
+    assert any(r["repo_slug"] == "team/always-visible" and r["has_github_token"] is True for r in repos_b)
+
+
+def test_repos_endpoint_exposes_no_store_and_storage_metadata(tmp_path: Path) -> None:
+    client, _ = _make_isolated_client(tmp_path)
+    resp = client.get("/api/workspaces/demo-workspace/repos")
+    assert resp.status_code == 200
+    assert "no-store" in resp.headers.get("cache-control", "")
+    body = resp.json()
+    assert "backend_mode" in body
+    assert isinstance(body["storage_durable"], bool)

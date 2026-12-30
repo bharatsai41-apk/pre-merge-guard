@@ -106,7 +106,9 @@ function chartColors() {
 
 /* Navigation & Overlays */
 function switchView(view) {
+  if (!VIEW_META[view]) view = "overview";
   activeView = view;
+  localStorage.setItem("abh26_view", view);
   document.querySelectorAll(".view-panel").forEach(p => p.classList.remove("active"));
   el(`view-${view}`).classList.add("active");
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === view));
@@ -180,6 +182,10 @@ function initTenant() {
   if (!input) return;
   const saved = localStorage.getItem("abh26_tenant");
   if (saved) input.value = saved;
+  input.addEventListener("input", () => {
+    const val = input.value.trim();
+    if (val) localStorage.setItem("abh26_tenant", val);
+  });
   input.addEventListener("change", () => {
     const val = input.value.trim() || "demo-workspace";
     localStorage.setItem("abh26_tenant", val);
@@ -344,13 +350,88 @@ function clearRepoError() {
   if (banner) banner.classList.remove("show");
 }
 
+function repoCacheKey(tenant) {
+  return `abh26_saved_repos_${tenant}`;
+}
+
+function readSavedReposSnapshot(tenant) {
+  try {
+    const raw = localStorage.getItem(repoCacheKey(tenant));
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedReposSnapshot(tenant, repos) {
+  try {
+    const slim = (repos || []).map(rp => ({
+      repo_slug: rp.repo_slug,
+      test_runner: rp.test_runner,
+      has_github_token: Boolean(rp.has_github_token),
+    }));
+    localStorage.setItem(repoCacheKey(tenant), JSON.stringify(slim));
+  } catch {}
+}
+
+function prefillMissingRepo(slug, runner) {
+  el("newRepoSlug").value = slug;
+  el("newRepoRunner").value = runner || "pytest";
+  el("newRepoSlug").focus();
+  showToast(`Pre-filled ${slug} — click Connect & Sync History`);
+}
+
+function dismissMissingReposNotice(tenant) {
+  writeSavedReposSnapshot(tenant, []);
+  const box = el("repoPersistenceNotice");
+  if (box) box.style.display = "none";
+  loadRepos();
+}
+
 async function loadRepos() {
   const tenant = getTenant();
   try {
-    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/repos`, { cache: "no-store" });
+    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/repos?_ts=${Date.now()}`, { cache: "no-store" });
     if (!r.ok) return;
     const d = await r.json();
-    el("reposBody").innerHTML = (d.repos || []).map(rp => `
+    const serverRepos = d.repos || [];
+
+    const storageBadge = el("repoStorageBadge");
+    if (storageBadge) {
+      const mode = d.backend_mode || "sqlite";
+      const durable = d.storage_durable !== false;
+      storageBadge.className = `badge mono ${durable ? "badge-emerald" : "badge-amber"}`;
+      storageBadge.textContent = durable ? `Storage: ${mode} (persistent)` : `Storage: ${mode} (ephemeral)`;
+    }
+
+    // Detect if server lost previously saved repos (e.g., container restart without Redis / persistent /data)
+    const prevSnapshot = readSavedReposSnapshot(tenant);
+    const serverSlugs = new Set(serverRepos.map(rp => String(rp.repo_slug).toLowerCase()));
+    const missing = prevSnapshot.filter(it => it && it.repo_slug && !serverSlugs.has(String(it.repo_slug).toLowerCase()));
+    const notice = el("repoPersistenceNotice");
+    if (notice) {
+      if (missing.length > 0) {
+        const itemsHtml = missing.map(m =>
+          `<button class="btn btn-sm" style="margin:4px 6px 0 0;" onclick="prefillMissingRepo('${escapeHtml(m.repo_slug)}', '${escapeHtml(m.test_runner || "pytest")}')">Restore ${escapeHtml(m.repo_slug)}</button>`
+        ).join("");
+        const warnText = d.storage_durable === false
+          ? "This server is running on ephemeral SQLite without Redis or persistent <code>/data</code> storage, so a restart/rebuild cleared saved repos."
+          : "Previously connected repositories are no longer on the server database (possible restart/rebuild).";
+        notice.innerHTML = `
+          <div><strong>Saved repo(s) missing after restart:</strong> ${warnText}</div>
+          <div style="margin-top:6px;display:flex;flex-wrap:wrap;align-items:center;">
+            ${itemsHtml}
+            <button class="btn btn-sm" style="margin:4px 0 0 0;" onclick="dismissMissingReposNotice('${escapeHtml(tenant)}')">Dismiss</button>
+          </div>`;
+        notice.style.display = "block";
+      } else {
+        notice.style.display = "none";
+        writeSavedReposSnapshot(tenant, serverRepos);
+      }
+    }
+
+    el("reposBody").innerHTML = serverRepos.map(rp => `
       <tr>
         <td class="mono" style="font-weight:500;">${escapeHtml(rp.repo_slug)}</td>
         <td><span class="badge badge-zinc mono">${escapeHtml(rp.test_runner)}</span></td>
@@ -375,6 +456,7 @@ async function loadRepos() {
 
 async function connectRepo() {
   const tenant = getTenant();
+  localStorage.setItem("abh26_tenant", tenant);
   const slug = el("newRepoSlug").value.trim();
   const runner = el("newRepoRunner").value;
   const rawToken = (el("newRepoToken")?.value || "").trim().replace(/^["']|["']$/g, "");
@@ -404,6 +486,10 @@ async function connectRepo() {
     }
     clearRepoError();
     if (el("newRepoToken")) el("newRepoToken").value = "";
+    // Record newly added repo in snapshot immediately so restarts are detectable
+    const snap = readSavedReposSnapshot(tenant).filter(it => String(it.repo_slug).toLowerCase() !== String(d.repo_slug).toLowerCase());
+    snap.unshift({ repo_slug: d.repo_slug, test_runner: d.test_runner, has_github_token: Boolean(d.has_github_token) });
+    writeSavedReposSnapshot(tenant, snap);
     const authNote = d.has_github_token ? " · User PAT saved" : "";
     showToast(`Verified & connected ${d.repo_slug} (${d.test_runner})${authNote}`);
     await loadRepos();
@@ -427,6 +513,9 @@ async function deleteRepo(repoId, repoSlug) {
       showToast(d.detail || "Failed to remove repository");
       return;
     }
+    // Remove intentionally deleted repo from snapshot so it does NOT trigger a restore notice
+    const snap = readSavedReposSnapshot(tenant).filter(it => String(it.repo_slug).toLowerCase() !== String(repoSlug).toLowerCase());
+    writeSavedReposSnapshot(tenant, snap);
     showToast(`Removed ${repoSlug}`);
     await loadRepos();
     if (el("repoFilter") && el("repoFilter").value === repoSlug) {
@@ -638,5 +727,10 @@ initTheme();
 initTenant();
 applyDiffPreset("auth");
 checkHealth();
-loadOverview();
-loadRepos();
+const initialView = localStorage.getItem("abh26_view");
+if (initialView && VIEW_META[initialView] && initialView !== "overview") {
+  switchView(initialView);
+} else {
+  loadOverview();
+  loadRepos();
+}
