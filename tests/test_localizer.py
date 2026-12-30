@@ -194,7 +194,8 @@ def test_multi_repo_onboarding_and_tailored_workflows(tmp_path: Path, monkeypatc
         yaml_text = wf.json()["yaml"]
         assert expected_cmd in yaml_text
         assert slug in yaml_text
-        assert "CI_PREDICTOR_API_KEY" in yaml_text
+        assert "https://pre-merge-guard.onrender.com" in yaml_text
+        assert "CI_PREDICTOR_API_KEY" not in yaml_text
 
     # Ping /predict with acme/service-go to flip webhook_verified
     client.post(

@@ -1,10 +1,9 @@
 name: PreMerge Guard — PR Risk Gate
 
-# Simple native GitHub Actions flow (NO webhook, NO PAT required):
-#   1. Commit this file to .github/workflows/pre_merge_gate.yml
-#   2. Add secret CI_PREDICTOR_API_KEY in Repo Settings -> Secrets and variables -> Actions
-#      (Optional: set variable PREDICTOR_URL to override https://pre-merge-guard.onrender.com)
-#      (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
+# Simple 1-step GitHub Actions flow (NO webhook, NO PAT, NO API key needed):
+#   Commit this file to .github/workflows/pre_merge_gate.yml on main/master.
+#   (Optional: set variable PREDICTOR_URL to override https://pre-merge-guard.onrender.com)
+#   (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
 on:
   pull_request:
     branches: [main, master]
@@ -35,8 +34,6 @@ jobs:
 
       - name: Score PR & localize crash hotspots (<30 ms)
         id: predict
-        env:
-          CI_PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
@@ -57,18 +54,8 @@ jobs:
             --argjson diff "$DIFF" \
             '{repo_slug:$repo, branch:$branch, author:$author, commit_sha:$sha, files_changed:$files, lines_added:$adds, lines_deleted:$dels, diff:$diff}')
 
-          if [ -z "$CI_PREDICTOR_API_KEY" ]; then
-            echo "::warning::CI_PREDICTOR_API_KEY secret is not set — defaulting to STANDARD full test suite."
-            echo "routing_tier=STANDARD" >> "$GITHUB_OUTPUT"
-            echo "recommended_tests=" >> "$GITHUB_OUTPUT"
-            echo "prediction_id=" >> "$GITHUB_OUTPUT"
-            echo "risk_pct=N/A" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           RESP=$(curl -sS --max-time 25 -X POST "${PREDICTOR_URL}/predict" \
             -H "Content-Type: application/json" \
-            -H "X-API-Key: ${CI_PREDICTOR_API_KEY}" \
             -d "$PAYLOAD" || true)
 
           TIER=$(echo "$RESP" | jq -r '.routing_tier // "STANDARD"' 2>/dev/null || echo "STANDARD")
@@ -152,12 +139,10 @@ jobs:
       - name: Post outcome feedback to PreMerge Guard
         if: always() && needs.risk-gate.outputs.prediction_id != ''
         env:
-          CI_PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           OUTCOME="PASS"
           [ "${{ job.status }}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
           curl -sf -X POST "${PREDICTOR_URL}/feedback" \
             -H "Content-Type: application/json" \
-            -H "X-API-Key: ${CI_PREDICTOR_API_KEY}" \
             -d "{\"prediction_id\":\"${{ needs.risk-gate.outputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\",\"run_url\":\"$RUN_URL\"}" || true

@@ -204,6 +204,7 @@ def test_generated_and_repo_workflow_use_simple_pr_and_optional_webhook(tmp_path
     assert "needs: risk-gate" in wf_pr
     assert "https://pre-merge-guard.onrender.com" in wf_pr
     assert "run_url" in wf_pr
+    assert "CI_PREDICTOR_API_KEY" not in wf_pr
 
     # Advanced optional YAML: zero-runner workflow_dispatch mode
     wf_wh = client.get(f"/api/workspaces/demo-workspace/repos/{repo['repo_id']}/workflow?mode=webhook").json()["yaml"]
@@ -212,6 +213,7 @@ def test_generated_and_repo_workflow_use_simple_pr_and_optional_webhook(tmp_path
     assert "refs/pull/" in wf_wh
     assert "run_url" in wf_wh
     assert "https://pre-merge-guard.onrender.com" in wf_wh
+    assert "CI_PREDICTOR_API_KEY" not in wf_wh
 
     # Repo's own workflow matches the simple native 2-job pull_request flow
     repo_wf = Path(".github/workflows/pre_merge_gate.yml").read_text(encoding="utf-8")
@@ -220,6 +222,7 @@ def test_generated_and_repo_workflow_use_simple_pr_and_optional_webhook(tmp_path
     assert "needs: risk-gate" in repo_wf
     assert "https://pre-merge-guard.onrender.com" in repo_wf
     assert "GITHUB_STEP_SUMMARY" in repo_wf
+    assert "CI_PREDICTOR_API_KEY" not in repo_wf
 
 
 def test_webhook_returns_422_without_pat_and_does_not_mark_active(tmp_path: Path, monkeypatch) -> None:

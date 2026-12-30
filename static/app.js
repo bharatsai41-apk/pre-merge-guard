@@ -72,7 +72,7 @@ async function openWorkflowModal(repoId, repoSlug, mode = "pull_request") {
       const whUrl = `${window.location.origin}/webhooks/github`;
       el("wfSetupHelp").innerHTML = `<strong>Advanced Zero-Runner Webhook Setup:</strong><br/>1. Commit this file to <code>main</code>/<code>master</code> (on a fork, enable Actions first).<br/>2. Add a GitHub Webhook (<strong>Pull requests</strong>) pointing to: <code class="mono">${escapeHtml(whUrl)}</code><br/>3. Connect the repo with a PAT having <strong>Actions: Read &amp; write</strong> and <strong>Commit statuses: Read &amp; write</strong>.`;
     } else {
-      el("wfSetupHelp").innerHTML = `<strong>2-Step Setup (NO webhook, NO PAT needed):</strong><br/>1. Commit this file to <code>.github/workflows/pre_merge_gate.yml</code> on <code>main</code>/<code>master</code>.<br/>2. Add repo secret <code>CI_PREDICTOR_API_KEY</code> (from <em>Policy &amp; Keys</em>) in <strong>Settings → Secrets and variables → Actions</strong>. Open any PR and both checks run natively!`;
+      el("wfSetupHelp").innerHTML = `<strong>1-Step Setup (NO webhook, NO PAT, NO API key needed):</strong><br/>Commit this file to <code>.github/workflows/pre_merge_gate.yml</code> on <code>main</code>/<code>master</code>. Open any PR and both checks run natively!`;
     }
   }
   el("yamlModalContent").textContent = d.yaml;

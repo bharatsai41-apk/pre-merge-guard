@@ -41,9 +41,11 @@ def test_demo_workspace_is_preseeded(tmp_path: Path) -> None:
 
 
 def test_predict_requires_api_key(tmp_path: Path) -> None:
+    # Keyless requests now default cleanly to demo-workspace (no CI_PREDICTOR_API_KEY secret required)
     client, _ = _make_isolated_client(tmp_path)
     resp = client.post("/predict", json={"files_changed": ["src/api/routes.py"]})
-    assert resp.status_code == 401
+    assert resp.status_code == 200
+    assert resp.json()["tenant_id"] == DEMO_TENANT_ID
 
 
 def test_predict_rejects_invalid_api_key(tmp_path: Path) -> None:

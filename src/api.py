@@ -138,9 +138,13 @@ if STATIC_DIR.exists():
 def _require_tenant(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> str:
     if not runtime.loaded:
         runtime.load()
+    # Allow keyless requests (no CI_PREDICTOR_API_KEY secret required) to route to demo-workspace.
+    # Still reject explicitly invalid non-empty keys and preserve multi-tenant isolation when keys are used.
+    if x_api_key is None or not x_api_key.strip():
+        return DEMO_TENANT_ID
     tenant_id = runtime.store.resolve_tenant_by_api_key(x_api_key)
     if tenant_id is None:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+        raise HTTPException(status_code=401, detail="Invalid X-API-Key header")
     return tenant_id
 
 
@@ -330,23 +334,20 @@ jobs:
         if: always()
         env:
           PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || '{DEFAULT_PUBLIC_URL}' }}}}
-          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
           RUN_URL: ${{{{ github.server_url }}}}/${{{{ github.repository }}}}/actions/runs/${{{{ github.run_id }}}}
         run: |
           OUTCOME="PASS"
           [ "${{{{ job.status }}}}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
           curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
             -H "Content-Type: application/json" \\
-            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
             -d "{{\\"prediction_id\\":\\"${{{{ inputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\",\\"run_url\\":\\"$RUN_URL\\"}}" || true
 """
 
     return f"""name: PreMerge Guard — PR Risk Gate ({repo_slug})
 
-# Simple native GitHub Actions flow (NO webhook, NO PAT required):
-#   1. Commit this file to .github/workflows/pre_merge_gate.yml
-#   2. Add secret CI_PREDICTOR_API_KEY in Repo Settings -> Secrets and variables -> Actions
-#      (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
+# Simple 1-step GitHub Actions flow (NO webhook, NO PAT, NO API key needed):
+#   Commit this file to .github/workflows/pre_merge_gate.yml on main/master.
+#   (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
 on:
   pull_request:
     branches: [main, master]
@@ -374,8 +375,6 @@ jobs:
 
       - name: Score PR & localize crash hotspots (<30 ms)
         id: predict
-        env:
-          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
         run: |
           BASE="${{{{ github.event.pull_request.base.sha }}}}"
           HEAD="${{{{ github.event.pull_request.head.sha }}}}"
@@ -394,17 +393,8 @@ jobs:
             --argjson diff "$DIFF" \\
             '{{repo_slug:$repo, branch:$branch, author:$author, commit_sha:$sha, files_changed:$files, lines_added:$adds, lines_deleted:$dels, diff:$diff}}')
 
-          if [ -z "$CI_PREDICTOR_API_KEY" ]; then
-            echo "::warning::CI_PREDICTOR_API_KEY secret missing — defaulting to STANDARD."
-            echo "routing_tier=STANDARD" >> "$GITHUB_OUTPUT"
-            echo "recommended_tests=" >> "$GITHUB_OUTPUT"
-            echo "prediction_id=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           RESP=$(curl -sS --max-time 25 -X POST "${{PREDICTOR_URL}}/predict" \\
             -H "Content-Type: application/json" \\
-            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
             -d "$PAYLOAD" || true)
 
           TIER=$(echo "$RESP" | jq -r '.routing_tier // "STANDARD"' 2>/dev/null || echo "STANDARD")
@@ -456,14 +446,12 @@ jobs:
       - name: Report outcome feedback
         if: always() && needs.risk-gate.outputs.prediction_id != ''
         env:
-          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
           RUN_URL: ${{{{ github.server_url }}}}/${{{{ github.repository }}}}/actions/runs/${{{{ github.run_id }}}}
         run: |
           OUTCOME="PASS"
           [ "${{{{ job.status }}}}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
           curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
             -H "Content-Type: application/json" \\
-            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
             -d "{{\\"prediction_id\\":\\"${{{{ needs.risk-gate.outputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\",\\"run_url\\":\\"$RUN_URL\\"}}" || true
 """
 

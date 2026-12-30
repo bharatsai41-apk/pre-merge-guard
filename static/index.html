@@ -406,15 +406,14 @@
         </div>
       </div>
       <div id="wfSetupHelp" style="font-size:12px;color:var(--text-secondary);background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;line-height:1.5;">
-        <strong>2-Step Setup (NO webhook, NO PAT needed):</strong><br/>
-        1. Commit this file to <code>.github/workflows/pre_merge_gate.yml</code> on <code>main</code>/<code>master</code>.<br/>
-        2. Add repo secret <code>CI_PREDICTOR_API_KEY</code> (from <em>Policy &amp; Keys</em>) in <strong>Settings → Secrets and variables → Actions</strong>. Open any PR and watch both checks run natively!
+        <strong>1-Step Setup (NO webhook, NO PAT, NO API key needed):</strong><br/>
+        Commit this file to <code>.github/workflows/pre_merge_gate.yml</code> on <code>main</code>/<code>master</code>. Open any PR and watch both checks run natively!
       </div>
       <pre id="yamlModalContent" class="code-block" style="max-height:52vh;overflow-y:auto;"></pre>
     </div>
   </div>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=2.3"></script>
+  <script src="/static/app.js?v=2.4"></script>
 </body>
 </html>
