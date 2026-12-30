@@ -2,8 +2,8 @@
 
 Allows PreMerge Guard to score a pull request directly from GitHub's ``pull_request``
 webhook (fetching only the PR file diffs via REST API, without cloning the repo or
-spinning up a GitHub Actions runner), post a commit status check, and dispatch the
-downstream CI/CD workflow ONLY after prediction finishes.
+spinning up a GitHub Actions runner), post a commit status check with a clickable
+workflow link, and dispatch the downstream CI/CD workflow ONLY after prediction finishes.
 """
 
 from __future__ import annotations
@@ -111,6 +111,52 @@ def format_pr_status_description(prediction: dict[str, Any]) -> str:
     return desc[:140]
 
 
+def _extract_response_error(resp: Any) -> str:
+    """Return a concise error message from a GitHub API response."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("message"):
+            return str(data["message"])[:280]
+    except Exception:
+        pass
+    detail = (getattr(resp, "text", "") or "").strip()[:280]
+    return detail or f"GitHub returned HTTP {getattr(resp, 'status_code', 'unknown')}"
+
+
+def resolve_workflow_file(
+    repo_slug: str,
+    github_token: str | None = None,
+    preferred: str = DEFAULT_WORKFLOW_FILE,
+    timeout: float = 8.0,
+) -> str:
+    """Return the workflow filename to dispatch (falls back to scanning repo workflows)."""
+    token = normalize_github_token(github_token)
+    if not token:
+        return preferred
+    url = f"{GITHUB_API_BASE}/repos/{repo_slug.strip().strip('/')}/actions/workflows"
+    try:
+        resp = requests.get(
+            url,
+            headers=_github_headers(github_token=token, allow_env_fallback=False),
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return preferred
+        workflows = (resp.json() or {}).get("workflows") or []
+        for wf in workflows:
+            path = str(wf.get("path") or "")
+            if path.endswith(f"/{preferred}") or path == preferred:
+                return preferred
+        for wf in workflows:
+            name = str(wf.get("name") or "").lower()
+            path = str(wf.get("path") or "")
+            if path.endswith((".yml", ".yaml")) and any(k in name or k in path.lower() for k in ("pre-merge", "pre_merge", "premerge")):
+                return path.rsplit("/", 1)[-1]
+    except Exception:
+        pass
+    return preferred
+
+
 def post_github_commit_status(
     repo_slug: str,
     sha: str,
@@ -142,7 +188,14 @@ def post_github_commit_status(
             json=payload,
             timeout=timeout,
         )
-        return {"posted": resp.status_code < 300, "status_code": resp.status_code}
+        ok = resp.status_code < 300
+        out: dict[str, Any] = {"posted": ok, "status_code": resp.status_code}
+        if target_url:
+            out["target_url"] = target_url
+        if not ok:
+            out["error"] = _extract_response_error(resp)
+            logger.warning("Commit status rejected (%s) for %s@%s: %s", resp.status_code, repo_slug, sha[:8], out["error"])
+        return out
     except requests.RequestException as exc:
         logger.warning("Failed to post commit status for %s@%s: %s", repo_slug, sha[:8], exc)
         return {"posted": False, "reason": str(exc)}
@@ -163,25 +216,32 @@ def dispatch_ci_workflow(
     if not ref:
         return {"dispatched": False, "reason": "missing_ref"}
 
-    url = (
-        f"{GITHUB_API_BASE}/repos/{repo_slug.strip().strip('/')}"
-        f"/actions/workflows/{workflow_file}/dispatches"
-    )
+    slug = repo_slug.strip().strip("/")
+    wf_file = workflow_file
+    headers = _github_headers(github_token=token, allow_env_fallback=False)
     payload = {"ref": ref, "inputs": inputs}
+
     try:
-        resp = requests.post(
-            url,
-            headers=_github_headers(github_token=token, allow_env_fallback=False),
-            json=payload,
-            timeout=timeout,
-        )
+        url = f"{GITHUB_API_BASE}/repos/{slug}/actions/workflows/{wf_file}/dispatches"
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 404:
+            fallback_wf = resolve_workflow_file(slug, github_token=token, preferred=wf_file, timeout=timeout)
+            if fallback_wf != wf_file:
+                wf_file = fallback_wf
+                url = f"{GITHUB_API_BASE}/repos/{slug}/actions/workflows/{wf_file}/dispatches"
+                resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+
         ok = resp.status_code in (200, 201, 204)
-        out: dict[str, Any] = {"dispatched": ok, "status_code": resp.status_code}
+        out: dict[str, Any] = {
+            "dispatched": ok,
+            "status_code": resp.status_code,
+            "workflow_file": wf_file,
+            "workflow_url": f"https://github.com/{slug}/actions/workflows/{wf_file}",
+        }
         if not ok:
-            detail = (getattr(resp, "text", "") or "").strip()[:300]
-            out["error"] = detail or f"GitHub returned HTTP {resp.status_code}"
-            logger.warning("Workflow dispatch rejected (%s) for %s@%s: %s", resp.status_code, repo_slug, ref, out["error"])
+            out["error"] = _extract_response_error(resp)
+            logger.warning("Workflow dispatch rejected (%s) for %s@%s (%s): %s", resp.status_code, slug, ref, wf_file, out["error"])
         return out
     except requests.RequestException as exc:
-        logger.warning("Failed to dispatch workflow %s for %s@%s: %s", workflow_file, repo_slug, ref, exc)
-        return {"dispatched": False, "reason": str(exc)}
+        logger.warning("Failed to dispatch workflow %s for %s@%s: %s", wf_file, slug, ref, exc)
+        return {"dispatched": False, "reason": str(exc), "workflow_file": wf_file}

@@ -4,7 +4,7 @@ name: ABH26-CLD-G17 Pre-Merge Failure Gate
 # GitHub sends pull_request webhooks directly to POST /webhooks/github on PreMerge Guard.
 # Prediction, 2-hop TIA test selection, and line-level crash localization finish in <30 ms
 # BEFORE any GitHub Actions runner starts. PreMerge Guard then dispatches this workflow
-# with the chosen routing_tier and recommended_tests.
+# with the chosen routing_tier, recommended_tests, prediction_id, pr_number, and pr_sha.
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +25,11 @@ on:
         description: "PreMerge Guard prediction ID for feedback loop"
         required: true
         type: string
+      pr_number:
+        description: "Pull request number (used to safely check out fork PR refs)"
+        required: false
+        default: ""
+        type: string
       pr_sha:
         description: "Pull request head commit SHA to test"
         required: false
@@ -41,24 +46,58 @@ jobs:
       - name: Checkout predicted PR commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.pr_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Switch to PR head commit (supports fork PRs)
+        if: inputs.pr_number != '' || inputs.pr_sha != ''
+        run: |
+          if [ -n "${{ inputs.pr_number }}" ]; then
+            git fetch origin "refs/pull/${{ inputs.pr_number }}/head:pr-head" && git checkout pr-head
+          elif [ -n "${{ inputs.pr_sha }}" ]; then
+            git checkout "${{ inputs.pr_sha }}"
+          fi
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
+      - name: Install Python dependencies (if present)
+        run: |
+          python -m pip install --upgrade pip pytest
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Resolve existing TIA test targets
+        id: tia
+        run: |
+          EXISTING=""
+          for t in ${{ inputs.recommended_tests }}; do
+            FILE_PART="${t%%::*}"
+            if [ -e "$FILE_PART" ]; then
+              EXISTING="$EXISTING $t"
+            fi
+          done
+          echo "targets=$(echo "$EXISTING" | xargs)" >> "$GITHUB_OUTPUT"
+
       - name: Run FAST_TRACK targeted tests
         if: inputs.routing_tier == 'FAST_TRACK'
         run: |
           echo "FAST_TRACK selected pre-build — running targeted smoke & impacted tests"
-          pytest --exitfirst -q ${{ inputs.recommended_tests }} || true
+          if [ -n "${{ steps.tia.outputs.targets }}" ]; then
+            pytest --exitfirst -q ${{ steps.tia.outputs.targets }} || true
+          else
+            pytest --exitfirst -q || true
+          fi
 
       - name: Run FAIL_FAST targeted tests first
         if: inputs.routing_tier == 'FAIL_FAST'
         run: |
           echo "FAIL_FAST selected pre-build — running high-risk tests first with --exitfirst"
-          pytest --exitfirst -q ${{ inputs.recommended_tests }}
+          if [ -n "${{ steps.tia.outputs.targets }}" ]; then
+            pytest --exitfirst -q ${{ steps.tia.outputs.targets }}
+          else
+            pytest --exitfirst -q
+          fi
 
       - name: Run STANDARD full test suite
         if: inputs.routing_tier == 'STANDARD'
@@ -66,11 +105,12 @@ jobs:
           echo "STANDARD selected pre-build — running full test suite"
           pytest -v
 
-      - name: Post feedback telemetry & reinforce line heatmap
+      - name: Post feedback telemetry & update PR commit status
         if: always()
         env:
           PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'http://localhost:7860' }}
           PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -n "${{ inputs.prediction_id }}" ]; then
             OUTCOME="PASS"
@@ -83,6 +123,7 @@ jobs:
               -d "{
                 \"prediction_id\": \"${{ inputs.prediction_id }}\",
                 \"actual_outcome\": \"$OUTCOME\",
-                \"actual_duration_sec\": 180
+                \"actual_duration_sec\": 180,
+                \"run_url\": \"$RUN_URL\"
               }" || true
           fi

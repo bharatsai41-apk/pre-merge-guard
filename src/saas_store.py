@@ -950,7 +950,7 @@ class SaaSStore:
         now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT prediction_id, tenant_id, repo, branch, author FROM prediction_logs WHERE prediction_id = ?",
+                "SELECT prediction_id, tenant_id, repo, branch, author, commit_sha FROM prediction_logs WHERE prediction_id = ?",
                 (prediction_id,),
             ).fetchone()
             if row is None:
@@ -966,6 +966,7 @@ class SaaSStore:
                 (actual_outcome, actual_duration_sec, now, prediction_id, tenant_id),
             )
             repo_slug = str(row["repo"])
+            commit_sha = str(row["commit_sha"] or "")
 
         heatmap_update = None
         if failed_file and failed_line is not None:
@@ -981,6 +982,7 @@ class SaaSStore:
             "prediction_id": prediction_id,
             "tenant_id": tenant_id,
             "repo_slug": repo_slug,
+            "commit_sha": commit_sha,
             "actual_outcome": actual_outcome,
             "actual_duration_sec": actual_duration_sec,
             "heatmap_updated": heatmap_update,

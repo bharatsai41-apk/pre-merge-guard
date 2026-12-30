@@ -110,13 +110,15 @@ def test_webhook_scores_pr_before_runner_and_dispatches_ci(tmp_path: Path, monke
 
     def _fake_status(**kw):
         assert kw["github_token"] == user_pat
+        assert kw["target_url"].endswith("/actions/workflows/pre_merge_gate.yml")
         calls.append(f"status:{kw['state']}")
-        return {"posted": True, "status_code": 201}
+        return {"posted": True, "status_code": 201, "target_url": kw["target_url"]}
 
     def _fake_dispatch(**kw):
         assert kw["github_token"] == user_pat
+        assert kw["inputs"]["pr_number"] == "42"
         calls.append(f"dispatch:{kw['inputs']['routing_tier']}")
-        return {"dispatched": True, "status_code": 204}
+        return {"dispatched": True, "status_code": 204, "workflow_file": "pre_merge_gate.yml"}
 
     monkeypatch.setattr(api_mod, "fetch_pr_files_from_github", _fake_fetch)
     monkeypatch.setattr(api_mod, "post_github_commit_status", _fake_status)
@@ -155,6 +157,7 @@ def test_webhook_skips_fast_track_runner_when_enabled(tmp_path: Path, monkeypatc
         tenant_id="demo-workspace",
         repo_slug="acme/docs-site",
         test_runner="pytest",
+        github_token="ghp_user_fast_track_token",
     )
 
     monkeypatch.setattr(
@@ -201,4 +204,145 @@ def test_generated_and_repo_workflow_use_workflow_dispatch(tmp_path: Path, monke
     repo_wf = Path(".github/workflows/pre_merge_gate.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in repo_wf
     assert "inputs.routing_tier" in repo_wf
+    assert "refs/pull/" in repo_wf
+    assert "run_url" in repo_wf
     assert "POST /predict" not in repo_wf
+    assert "refs/pull/" in wf
+    assert "run_url" in wf
+
+
+def test_webhook_returns_422_without_pat_and_does_not_mark_active(tmp_path: Path, monkeypatch) -> None:
+    import src.api as api_mod
+
+    monkeypatch.setenv("TESTING", "1")
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    client, store = _make_client(tmp_path)
+    repo = store.create_connected_repo(
+        tenant_id="demo-workspace",
+        repo_slug="acme/public-no-pat",
+        test_runner="pytest",
+    )
+    monkeypatch.setattr(
+        api_mod,
+        "fetch_pr_files_from_github",
+        lambda repo_slug, pr_number, github_token=None: {
+            "files_changed": ["app.py"],
+            "lines_added": 5,
+            "lines_deleted": 1,
+            "diff": "",
+        },
+    )
+
+    resp = client.post(
+        "/webhooks/github",
+        json=_sample_pr_event(repo_slug="acme/public-no-pat", pr_number=9),
+        headers={"X-GitHub-Event": "pull_request"},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["error_code"] == "PAT_REQUIRED_FOR_DISPATCH"
+    refreshed = store.get_connected_repo("demo-workspace", repo["repo_id"])
+    assert refreshed is not None and refreshed["webhook_verified"] is False
+
+
+def test_webhook_returns_502_when_dispatch_rejected_and_feedback_updates_status(tmp_path: Path, monkeypatch) -> None:
+    import src.api as api_mod
+    from src.saas_store import DEMO_API_KEY
+
+    monkeypatch.setenv("TESTING", "1")
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("PREMERGE_SKIP_FAST_TRACK_DISPATCH", raising=False)
+    client, store = _make_client(tmp_path)
+    repo = store.create_connected_repo(
+        tenant_id="demo-workspace",
+        repo_slug="acme/dispatch-fail",
+        test_runner="pytest",
+        github_token="ghp_readonly_actions_pat",
+    )
+    monkeypatch.setattr(
+        api_mod,
+        "fetch_pr_files_from_github",
+        lambda repo_slug, pr_number, github_token=None: {
+            "files_changed": ["src/core.py"],
+            "lines_added": 20,
+            "lines_deleted": 4,
+            "diff": "",
+        },
+    )
+    status_calls: list[dict] = []
+
+    def _capture_status(**kw):
+        status_calls.append(kw)
+        return {"posted": True, "status_code": 201}
+
+    monkeypatch.setattr(api_mod, "post_github_commit_status", _capture_status)
+    monkeypatch.setattr(
+        api_mod,
+        "dispatch_ci_workflow",
+        lambda **kw: {"dispatched": False, "status_code": 403, "error": "Resource not accessible by personal access token"},
+    )
+
+    resp = client.post(
+        "/webhooks/github",
+        json=_sample_pr_event(repo_slug="acme/dispatch-fail", pr_number=12),
+        headers={"X-GitHub-Event": "pull_request"},
+    )
+    assert resp.status_code == 502
+    assert resp.json()["error_code"] == "WORKFLOW_DISPATCH_FAILED"
+    assert "Resource not accessible" in resp.json()["message"]
+    assert store.get_connected_repo("demo-workspace", repo["repo_id"])["webhook_verified"] is False
+
+    # Now verify POST /feedback updates commit status on that PR head SHA with run_url
+    pred_id = resp.json()["prediction"]["prediction_id"]
+    run_url = "https://github.com/acme/dispatch-fail/actions/runs/999"
+    fb = client.post(
+        "/feedback",
+        headers={"X-API-Key": DEMO_API_KEY},
+        json={
+            "prediction_id": pred_id,
+            "actual_outcome": "DETERMINISTIC_FAIL",
+            "actual_duration_sec": 42,
+            "run_url": run_url,
+        },
+    )
+    assert fb.status_code == 200
+    assert fb.json()["github_status_update"]["posted"] is True
+    assert status_calls[-1]["state"] == "failure"
+    assert status_calls[-1]["target_url"] == run_url
+    assert status_calls[-1]["sha"] == "abc123deadbeef"
+
+
+def test_dispatch_ci_workflow_resolves_custom_workflow_filename(monkeypatch) -> None:
+    import src.github_webhook as wh_mod
+
+    post_urls: list[str] = []
+
+    class _Resp:
+        def __init__(self, code, data=None, text=""):
+            self.status_code = code
+            self._data = data or {}
+            self.text = text
+
+        def json(self):
+            return self._data
+
+    def _fake_post(url, headers=None, json=None, timeout=8.0):
+        post_urls.append(url)
+        if url.endswith("/pre_merge_gate.yml/dispatches"):
+            return _Resp(404, {"message": "Not Found"})
+        return _Resp(204)
+
+    def _fake_get(url, headers=None, timeout=8.0):
+        return _Resp(200, {"workflows": [{"name": "Pre-Merge Gate", "path": ".github/workflows/pre-merge-ci.yml"}]})
+
+    monkeypatch.setattr(wh_mod.requests, "post", _fake_post)
+    monkeypatch.setattr(wh_mod.requests, "get", _fake_get)
+
+    res = wh_mod.dispatch_ci_workflow(
+        repo_slug="acme/custom-wf",
+        ref="main",
+        inputs={"routing_tier": "STANDARD"},
+        github_token="ghp_test_token",
+    )
+    assert res["dispatched"] is True
+    assert res["workflow_file"] == "pre-merge-ci.yml"
+    assert len(post_urls) == 2

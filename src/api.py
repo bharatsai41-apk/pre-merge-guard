@@ -48,6 +48,7 @@ from src.dataset_fetcher import (
 )
 from src.features import LeakFreeFeatureState, compute_single_pr_features
 from src.github_webhook import (
+    DEFAULT_WORKFLOW_FILE,
     dispatch_ci_workflow,
     fetch_pr_files_from_github,
     format_pr_status_description,
@@ -195,20 +196,35 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
     """Generate a copy-ready ``.github/workflows/pre_merge_gate.yml`` tailored to the repo's runner."""
     runner_cmds = {
         "pytest": {
-            "setup": "      - uses: actions/setup-python@v5\n        with:\n          python-version: '3.11'",
-            "fast": "pytest -x -q $TESTS || true",
-            "fail_fast": "pytest -x -q $TESTS",
+            "setup": (
+                "      - uses: actions/setup-python@v5\n"
+                "        with:\n"
+                "          python-version: '3.11'\n"
+                "      - name: Install Python dependencies\n"
+                "        run: |\n"
+                "          python -m pip install --upgrade pip pytest\n"
+                "          [ -f requirements.txt ] && pip install -r requirements.txt || true"
+            ),
+            "fast": "if [ -n \"$EXISTING\" ]; then pytest -x -q $EXISTING || true; else pytest -x -q || true; fi",
+            "fail_fast": "if [ -n \"$EXISTING\" ]; then pytest -x -q $EXISTING; else pytest -x -q; fi",
             "full": "pytest -v",
         },
         "jest": {
-            "setup": "      - uses: actions/setup-node@v4\n        with:\n          node-version: '20'",
-            "fast": "npx jest --bail --passWithNoTests $TESTS || true",
-            "fail_fast": "npx jest --bail $TESTS",
+            "setup": (
+                "      - uses: actions/setup-node@v4\n"
+                "        with:\n"
+                "          node-version: '20'\n"
+                "      - name: Install Node dependencies\n"
+                "        run: |\n"
+                "          if [ -f package-lock.json ]; then npm ci; elif [ -f package.json ]; then npm install; fi"
+            ),
+            "fast": "if [ -n \"$EXISTING\" ]; then npx jest --bail --passWithNoTests $EXISTING || true; else npx jest --bail --passWithNoTests || true; fi",
+            "fail_fast": "if [ -n \"$EXISTING\" ]; then npx jest --bail --passWithNoTests $EXISTING; else npx jest --bail --passWithNoTests; fi",
             "full": "npx jest",
         },
         "dotnet": {
             "setup": "      - uses: actions/setup-dotnet@v4\n        with:\n          dotnet-version: '8.0.x'",
-            "fast": "dotnet test --no-build --verbosity minimal || true",
+            "fast": "dotnet test --verbosity minimal || true",
             "fail_fast": "dotnet test --blame-hang-timeout 2m --verbosity normal",
             "full": "dotnet test",
         },
@@ -227,7 +243,7 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
 #   POST <PREDICTOR_URL>/webhooks/github
 # PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
 # runner starts, posts a commit status check, and dispatches this workflow
-# with the chosen routing_tier and recommended_tests.
+# with the chosen routing_tier, recommended_tests, prediction_id, pr_number, and pr_sha.
 on:
   workflow_dispatch:
     inputs:
@@ -245,6 +261,11 @@ on:
         description: "PreMerge Guard prediction ID for feedback loop"
         required: true
         type: string
+      pr_number:
+        description: "Pull request number (supports fork PR checkouts)"
+        required: false
+        default: ""
+        type: string
       pr_sha:
         description: "Pull request head commit SHA to test"
         required: false
@@ -257,20 +278,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{{{ inputs.pr_sha || github.sha }}}}
+          fetch-depth: 0
+
+      - name: Switch to PR head commit (supports fork PRs)
+        if: inputs.pr_number != '' || inputs.pr_sha != ''
+        run: |
+          if [ -n "${{{{ inputs.pr_number }}}}" ]; then
+            git fetch origin "refs/pull/${{{{ inputs.pr_number }}}}/head:pr-head" && git checkout pr-head
+          elif [ -n "${{{{ inputs.pr_sha }}}}" ]; then
+            git checkout "${{{{ inputs.pr_sha }}}}"
+          fi
 
 {cfg["setup"]}
+
+      - name: Resolve existing TIA test targets
+        id: tia
+        run: |
+          EXISTING=""
+          for t in ${{{{ inputs.recommended_tests }}}}; do
+            FILE_PART="${{t%%::*}}"
+            [ -e "$FILE_PART" ] && EXISTING="$EXISTING $t"
+          done
+          echo "targets=$(echo "$EXISTING" | xargs)" >> "$GITHUB_OUTPUT"
 
       - name: FAST_TRACK targeted verification ({test_runner})
         if: inputs.routing_tier == 'FAST_TRACK'
         run: |
-          TESTS="${{{{ inputs.recommended_tests }}}}"
+          EXISTING="${{{{ steps.tia.outputs.targets }}}}"
           {cfg["fast"]}
 
       - name: FAIL_FAST high-risk execution ({test_runner})
         if: inputs.routing_tier == 'FAIL_FAST'
         run: |
-          TESTS="${{{{ inputs.recommended_tests }}}}"
+          EXISTING="${{{{ steps.tia.outputs.targets }}}}"
           {cfg["fail_fast"]}
 
       - name: STANDARD full test suite ({test_runner})
@@ -278,18 +318,19 @@ jobs:
         run: |
           {cfg["full"]}
 
-      - name: Report outcome & reinforce line heatmap
+      - name: Report outcome & update PR commit status
         if: always()
         env:
           PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || 'http://localhost:7860' }}}}
           CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
+          RUN_URL: ${{{{ github.server_url }}}}/${{{{ github.repository }}}}/actions/runs/${{{{ github.run_id }}}}
         run: |
           OUTCOME="PASS"
           [ "${{{{ job.status }}}}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
           curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
             -H "Content-Type: application/json" \\
             -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
-            -d "{{\\"prediction_id\\":\\"${{{{ inputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\"}}" || true
+            -d "{{\\"prediction_id\\":\\"${{{{ inputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\",\\"run_url\\":\\"$RUN_URL\\"}}" || true
 """
 
 
@@ -360,6 +401,7 @@ class FeedbackRequest(BaseModel):
     failing_test_ids: list[str] = Field(default_factory=list)
     failed_file: str | None = Field(default=None)
     failed_line: int | None = Field(default=None, ge=1)
+    run_url: str | None = Field(default=None, max_length=512)
 
 
 # === Endpoints ===
@@ -539,7 +581,7 @@ def get_repo_workflow(tenant_id: str, repo_id: str) -> dict[str, Any]:
     }
 
 
-def _run_prediction(payload: PredictRequest, tenant_id: str) -> dict[str, Any]:
+def _run_prediction(payload: PredictRequest, tenant_id: str, *, mark_webhook: bool = True) -> dict[str, Any]:
     """Core <30 ms prediction pipeline shared by ``POST /predict`` and ``POST /webhooks/github``."""
     t0 = time.perf_counter()
     if runtime.booster is None:
@@ -610,8 +652,12 @@ def _run_prediction(payload: PredictRequest, tenant_id: str) -> dict[str, Any]:
         top_k=5,
     )
 
-    # Mark connected repo webhook verified on first live PR ping
-    webhook_activated = runtime.store.mark_repo_webhook_active(tenant_id=tenant_id, repo_slug=effective_repo)
+    # Mark connected repo webhook verified only when caller confirms delivery/ping succeeded
+    webhook_activated = (
+        runtime.store.mark_repo_webhook_active(tenant_id=tenant_id, repo_slug=effective_repo)
+        if mark_webhook
+        else False
+    )
 
     prediction_id = f"pred_{uuid.uuid4().hex[:12]}"
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -746,21 +792,46 @@ async def github_pre_build_webhook(
         lines_deleted=int(pr_diff["lines_deleted"]),
         diff=pr_diff["diff"],
     )
-    prediction = _run_prediction(pred_payload, tenant_id=tenant_id)
+    prediction = _run_prediction(pred_payload, tenant_id=tenant_id, mark_webhook=False)
 
     tier = str(prediction["routing_tier"])
+    workflow_url = f"https://github.com/{repo_slug}/actions/workflows/{DEFAULT_WORKFLOW_FILE}"
+    skip_fast_track = os.getenv("PREMERGE_SKIP_FAST_TRACK_DISPATCH", "0") == "1"
+
+    # Never return a misleading 200 OK when no user PAT is configured to post status or trigger CI
+    if not user_pat:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "status": "pat_required",
+                "error_code": "PAT_REQUIRED_FOR_DISPATCH",
+                "message": (
+                    f"PR #{pr_number} on '{repo_slug}' was scored ({tier}), but no user-generated PAT is saved on this repo. "
+                    "Re-add this repository with a PAT having 'Actions: Read and write' and 'Commit statuses: Read and write' "
+                    "to post PR status checks and trigger workflow_dispatch."
+                ),
+                "runner_started_for_analysis": False,
+                "repo_slug": repo_slug,
+                "pr_number": pr_number,
+                "prediction": prediction,
+                "commit_status": {"posted": False, "reason": "no_user_pat"},
+                "workflow_dispatch": {"dispatched": False, "reason": "no_user_pat"},
+            },
+        )
+
     status_state = "success" if tier == "FAST_TRACK" else "pending"
     status_res = post_github_commit_status(
         repo_slug=repo_slug,
         sha=head_sha,
         state=status_state,
         description=format_pr_status_description(prediction),
+        target_url=workflow_url,
         github_token=user_pat,
     )
 
-    skip_fast_track = os.getenv("PREMERGE_SKIP_FAST_TRACK_DISPATCH", "0") == "1"
     if tier == "FAST_TRACK" and skip_fast_track:
         dispatch_res: dict[str, Any] = {"dispatched": False, "reason": "skipped_fast_track_zero_runner"}
+        dispatch_ok = True
     else:
         dispatch_res = dispatch_ci_workflow(
             repo_slug=repo_slug,
@@ -769,21 +840,48 @@ async def github_pre_build_webhook(
                 "routing_tier": tier,
                 "recommended_tests": " ".join(prediction["recommended_tests"]),
                 "prediction_id": str(prediction["prediction_id"]),
+                "pr_number": str(pr_number),
                 "pr_sha": head_sha,
             },
             github_token=user_pat,
         )
+        dispatch_ok = bool(dispatch_res.get("dispatched"))
 
-    return {
-        "status": "scored_pre_build",
-        "mode": "pre_build_webhook",
-        "runner_started_for_analysis": False,
-        "repo_slug": repo_slug,
-        "pr_number": pr_number,
-        "prediction": prediction,
-        "commit_status": status_res,
-        "workflow_dispatch": dispatch_res,
-    }
+    status_ok = bool(status_res.get("posted"))
+    if status_ok and dispatch_ok:
+        prediction["webhook_verified"] = runtime.store.mark_repo_webhook_active(tenant_id=tenant_id, repo_slug=repo_slug)
+        return {
+            "status": "scored_pre_build",
+            "mode": "pre_build_webhook",
+            "runner_started_for_analysis": False,
+            "repo_slug": repo_slug,
+            "pr_number": pr_number,
+            "prediction": prediction,
+            "commit_status": status_res,
+            "workflow_dispatch": dispatch_res,
+        }
+
+    # Surface the real failure code/message in GitHub Webhook -> Recent Deliveries
+    err_code = "WORKFLOW_DISPATCH_FAILED" if not dispatch_ok else "COMMIT_STATUS_FAILED"
+    err_detail = (
+        (dispatch_res.get("error") or dispatch_res.get("reason") or "Failed to dispatch workflow_dispatch")
+        if not dispatch_ok
+        else (status_res.get("error") or status_res.get("reason") or "Failed to post commit status")
+    )
+    return JSONResponse(
+        status_code=502,
+        content={
+            "status": "dispatch_or_status_failed",
+            "error_code": err_code,
+            "message": f"PR #{pr_number} scored ({tier}), but GitHub rejected the next step: {err_detail}",
+            "runner_started_for_analysis": False,
+            "repo_slug": repo_slug,
+            "pr_number": pr_number,
+            "prediction": prediction,
+            "commit_status": status_res,
+            "workflow_dispatch": dispatch_res,
+        },
+    )
 
 
 @app.post("/feedback")
@@ -810,7 +908,28 @@ def submit_feedback(payload: FeedbackRequest, tenant_id: str = Depends(_require_
             timestamp=datetime.now(timezone.utc),
             outcome=payload.actual_outcome,
         )
-    return {"status": "recorded", **updated}
+
+    # Close the loop on GitHub PR commit status: update pending -> success / failure with run URL
+    github_status_update: dict[str, Any] | None = None
+    repo_slug = str(updated.get("repo_slug") or "")
+    commit_sha = str(updated.get("commit_sha") or "")
+    if repo_slug and commit_sha and commit_sha not in {"head", ""}:
+        connected = runtime.store.find_connected_repo_by_slug(repo_slug)
+        if connected is not None and str(connected["tenant_id"]) == str(tenant_id):
+            user_pat = runtime.store.get_repo_github_token(tenant_id=tenant_id, repo_id=str(connected["repo_id"]))
+            if user_pat:
+                final_state = "success" if payload.actual_outcome == "PASS" else "failure"
+                dur_txt = f" in {payload.actual_duration_sec:.0f}s" if payload.actual_duration_sec else ""
+                github_status_update = post_github_commit_status(
+                    repo_slug=repo_slug,
+                    sha=commit_sha,
+                    state=final_state,
+                    description=f"CI finished: {payload.actual_outcome}{dur_txt}",
+                    target_url=payload.run_url,
+                    github_token=user_pat,
+                )
+
+    return {"status": "recorded", **updated, "github_status_update": github_status_update}
 
 
 @app.get("/api/benchmarks")
