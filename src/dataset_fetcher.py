@@ -119,14 +119,40 @@ def _diagnose_pat_failure(headers: dict[str, str], slug: str, timeout: float = 8
         except Exception:
             login = ""
         who = f" as @{login}" if login else ""
+        # Check which repositories (especially private ones) this PAT can actually see
+        repo_hint = ""
+        try:
+            r_resp = requests.get(
+                f"{GITHUB_API_BASE}/user/repos",
+                headers=headers,
+                params={"visibility": "all", "affiliation": "owner,collaborator,organization_member", "per_page": 100},
+                timeout=timeout,
+            )
+            if r_resp.status_code == 200:
+                items = r_resp.json()
+                if isinstance(items, list):
+                    priv_names = [str(it.get("full_name")) for it in items if isinstance(it, dict) and it.get("private")]
+                    all_names = [str(it.get("full_name")) for it in items if isinstance(it, dict) and it.get("full_name")]
+                    if not priv_names:
+                        repo_hint = (
+                            " This PAT currently has access to 0 private repositories "
+                            "(check 'Repository access' above Permissions — pick 'All repositories' or select this repo, then click Update token)."
+                        )
+                    else:
+                        sample = ", ".join(priv_names[:8])
+                        repo_hint = f" Private repos this PAT can see ({len(priv_names)}): {sample}."
+                    if slug.lower() in {n.lower() for n in all_names}:
+                        repo_hint += " Note: repo appears in /user/repos — check exact owner/repo spelling."
+        except Exception:
+            pass
         return GitHubVerificationError(
             status_code=404,
             error_code="REPO_NOT_FOUND_OR_NO_ACCESS",
             message=(
-                f"Your PAT is valid (authenticated{who}), but cannot access '{slug}'. "
+                f"Your PAT is valid (authenticated{who}), but cannot access '{slug}'.{repo_hint} "
                 "Check the repository name and grant access in your PAT "
-                "(Classic PAT: enable 'repo' scope; Fine-grained PAT: select this repo with "
-                "Metadata: Read, Contents: Read, Pull requests: Read, Actions: Read, Commit statuses: Write)."
+                "(Classic PAT: enable 'repo' scope; Fine-grained PAT: select this repo under 'Repository access' with "
+                "Metadata: Read, Contents: Read, Pull requests: Read, Actions: Read & write, Commit statuses: Write)."
             ),
         )
     return None
