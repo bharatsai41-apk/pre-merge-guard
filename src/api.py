@@ -193,8 +193,13 @@ def _ingest_repo_history_background(
         runtime.store.update_repo_sync_status(tenant_id=tenant_id, repo_id=repo_id, builds_ingested=0, status="READY")
 
 
-def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
-    """Generate a copy-ready ``.github/workflows/pre_merge_gate.yml`` tailored to the repo's runner."""
+def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str, mode: str = "pull_request") -> str:
+    """Generate a copy-ready ``.github/workflows/pre_merge_gate.yml`` tailored to the repo's runner.
+
+    Modes:
+      - ``pull_request`` (default, simplest): Native 2-job GitHub Actions workflow — NO webhook or PAT required.
+      - ``webhook`` (advanced): Zero-runner ``workflow_dispatch`` workflow triggered by ``POST /webhooks/github``.
+    """
     runner_cmds = {
         "pytest": {
             "setup": (
@@ -237,9 +242,11 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str) -> str:
         },
     }
     cfg = runner_cmds.get(test_runner, runner_cmds["pytest"])
-    return f"""name: Pre-Merge CI/CD Failure Gate ({repo_slug})
 
-# Zero-runner pre-build architecture:
+    if mode == "webhook":
+        return f"""name: Pre-Merge CI/CD Failure Gate ({repo_slug})
+
+# Advanced zero-runner pre-build architecture:
 # Configure a GitHub pull_request webhook pointing to:
 #   POST {DEFAULT_PUBLIC_URL}/webhooks/github
 # PreMerge Guard scores the PR via GitHub REST API diffs in <30 ms BEFORE any
@@ -332,6 +339,132 @@ jobs:
             -H "Content-Type: application/json" \\
             -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
             -d "{{\\"prediction_id\\":\\"${{{{ inputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\",\\"run_url\\":\\"$RUN_URL\\"}}" || true
+"""
+
+    return f"""name: PreMerge Guard — PR Risk Gate ({repo_slug})
+
+# Simple native GitHub Actions flow (NO webhook, NO PAT required):
+#   1. Commit this file to .github/workflows/pre_merge_gate.yml
+#   2. Add secret CI_PREDICTOR_API_KEY in Repo Settings -> Secrets and variables -> Actions
+#      (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
+on:
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  PREDICTOR_URL: ${{{{ vars.PREDICTOR_URL || '{DEFAULT_PUBLIC_URL}' }}}}
+
+jobs:
+  risk-gate:
+    name: 1. PreMerge Risk Gate
+    runs-on: ubuntu-latest
+    outputs:
+      routing_tier: ${{{{ steps.predict.outputs.routing_tier }}}}
+      recommended_tests: ${{{{ steps.predict.outputs.recommended_tests }}}}
+      prediction_id: ${{{{ steps.predict.outputs.prediction_id }}}}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Score PR & localize crash hotspots (<30 ms)
+        id: predict
+        env:
+          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
+        run: |
+          BASE="${{{{ github.event.pull_request.base.sha }}}}"
+          HEAD="${{{{ github.event.pull_request.head.sha }}}}"
+          DIFF=$(git diff -U3 "$BASE" "$HEAD" | head -c 60000 | jq -Rs .)
+          FILES=$(git diff --name-only "$BASE" "$HEAD" | jq -R -s -c 'split("\\n") | map(select(length > 0))')
+          ADD=$(git diff --numstat "$BASE" "$HEAD" | awk '$1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}')
+          DEL=$(git diff --numstat "$BASE" "$HEAD" | awk '$2 ~ /^[0-9]+$/ {{s+=$2}} END {{print s+0}}')
+          PAYLOAD=$(jq -n \\
+            --arg repo "{repo_slug}" \\
+            --arg branch "${{{{ github.head_ref }}}}" \\
+            --arg author "${{{{ github.actor }}}}" \\
+            --arg sha "$HEAD" \\
+            --argjson files "$FILES" \\
+            --argjson adds "$ADD" \\
+            --argjson dels "$DEL" \\
+            --argjson diff "$DIFF" \\
+            '{{repo_slug:$repo, branch:$branch, author:$author, commit_sha:$sha, files_changed:$files, lines_added:$adds, lines_deleted:$dels, diff:$diff}}')
+
+          if [ -z "$CI_PREDICTOR_API_KEY" ]; then
+            echo "::warning::CI_PREDICTOR_API_KEY secret missing — defaulting to STANDARD."
+            echo "routing_tier=STANDARD" >> "$GITHUB_OUTPUT"
+            echo "recommended_tests=" >> "$GITHUB_OUTPUT"
+            echo "prediction_id=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RESP=$(curl -sS --max-time 25 -X POST "${{PREDICTOR_URL}}/predict" \\
+            -H "Content-Type: application/json" \\
+            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
+            -d "$PAYLOAD" || true)
+
+          TIER=$(echo "$RESP" | jq -r '.routing_tier // "STANDARD"' 2>/dev/null || echo "STANDARD")
+          TESTS=$(echo "$RESP" | jq -r '(.recommended_tests // []) | join(" ")' 2>/dev/null || echo "")
+          PRED_ID=$(echo "$RESP" | jq -r '.prediction_id // ""' 2>/dev/null || echo "")
+          RISK=$(echo "$RESP" | jq -r 'if .risk_score then ((.risk_score * 1000 | round) / 10 | tostring) else "N/A" end' 2>/dev/null || echo "N/A")
+          echo "routing_tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "recommended_tests=$TESTS" >> "$GITHUB_OUTPUT"
+          echo "prediction_id=$PRED_ID" >> "$GITHUB_OUTPUT"
+          echo "### PreMerge Guard: $TIER (${{RISK}}% risk)" >> "$GITHUB_STEP_SUMMARY"
+
+  execute-routed-tests:
+    name: 2. Execute Routed Tests (${{{{ needs.risk-gate.outputs.routing_tier }}}})
+    needs: risk-gate
+    if: needs.risk-gate.outputs.routing_tier != 'FAST_TRACK' || vars.PREMERGE_SKIP_FAST_TRACK != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+{cfg["setup"]}
+
+      - name: Resolve existing TIA test targets
+        id: tia
+        run: |
+          EXISTING=""
+          for t in ${{{{ needs.risk-gate.outputs.recommended_tests }}}}; do
+            FILE_PART="${{t%%::*}}"
+            [ -e "$FILE_PART" ] && EXISTING="$EXISTING $t"
+          done
+          echo "targets=$(echo "$EXISTING" | xargs)" >> "$GITHUB_OUTPUT"
+
+      - name: FAST_TRACK targeted verification ({test_runner})
+        if: needs.risk-gate.outputs.routing_tier == 'FAST_TRACK'
+        run: |
+          EXISTING="${{{{ steps.tia.outputs.targets }}}}"
+          {cfg["fast"]}
+
+      - name: FAIL_FAST high-risk execution ({test_runner})
+        if: needs.risk-gate.outputs.routing_tier == 'FAIL_FAST'
+        run: |
+          EXISTING="${{{{ steps.tia.outputs.targets }}}}"
+          {cfg["fail_fast"]}
+
+      - name: STANDARD full test suite ({test_runner})
+        if: needs.risk-gate.outputs.routing_tier == 'STANDARD'
+        run: |
+          {cfg["full"]}
+
+      - name: Report outcome feedback
+        if: always() && needs.risk-gate.outputs.prediction_id != ''
+        env:
+          CI_PREDICTOR_API_KEY: ${{{{ secrets.CI_PREDICTOR_API_KEY }}}}
+          RUN_URL: ${{{{ github.server_url }}}}/${{{{ github.repository }}}}/actions/runs/${{{{ github.run_id }}}}
+        run: |
+          OUTCOME="PASS"
+          [ "${{{{ job.status }}}}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
+          curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
+            -H "Content-Type: application/json" \\
+            -H "X-API-Key: ${{CI_PREDICTOR_API_KEY}}" \\
+            -d "{{\\"prediction_id\\":\\"${{{{ needs.risk-gate.outputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\",\\"run_url\\":\\"$RUN_URL\\"}}" || true
 """
 
 
@@ -565,18 +698,24 @@ def list_repositories(tenant_id: str):
 
 
 @app.get("/api/workspaces/{tenant_id}/repos/{repo_id}/workflow")
-def get_repo_workflow(tenant_id: str, repo_id: str) -> dict[str, Any]:
+def get_repo_workflow(
+    tenant_id: str,
+    repo_id: str,
+    mode: str = Query(default="pull_request", pattern=r"^(pull_request|webhook)$"),
+) -> dict[str, Any]:
     repo_rec = runtime.store.get_connected_repo(tenant_id=tenant_id, repo_id=repo_id)
     if repo_rec is None:
         raise HTTPException(status_code=404, detail=f"Connected repo '{repo_id}' not found for tenant '{tenant_id}'")
     yaml_content = _generate_tailored_workflow_yaml(
         repo_slug=repo_rec["repo_slug"],
         test_runner=repo_rec["test_runner"],
+        mode=mode,
     )
     return {
         "repo_id": repo_id,
         "repo_slug": repo_rec["repo_slug"],
         "test_runner": repo_rec["test_runner"],
+        "mode": mode,
         "filename": ".github/workflows/pre_merge_gate.yml",
         "yaml": yaml_content,
     }

@@ -1,98 +1,143 @@
-name: ABH26-CLD-G17 Pre-Merge Failure Gate
+name: PreMerge Guard — PR Risk Gate
 
-# Zero-runner pre-build architecture:
-# GitHub sends pull_request webhooks directly to POST /webhooks/github on PreMerge Guard.
-# Prediction, 2-hop TIA test selection, and line-level crash localization finish in <30 ms
-# BEFORE any GitHub Actions runner starts. PreMerge Guard then dispatches this workflow
-# with the chosen routing_tier, recommended_tests, prediction_id, pr_number, and pr_sha.
+# Simple native GitHub Actions flow (NO webhook, NO PAT required):
+#   1. Commit this file to .github/workflows/pre_merge_gate.yml
+#   2. Add secret CI_PREDICTOR_API_KEY in Repo Settings -> Secrets and variables -> Actions
+#      (Optional: set variable PREDICTOR_URL to override https://pre-merge-guard.onrender.com)
+#      (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
 on:
-  workflow_dispatch:
-    inputs:
-      routing_tier:
-        description: "Pre-build routing tier (FAST_TRACK, STANDARD, FAIL_FAST)"
-        required: true
-        type: choice
-        options:
-          - FAST_TRACK
-          - STANDARD
-          - FAIL_FAST
-      recommended_tests:
-        description: "Space-separated TIA test IDs selected before runner startup"
-        required: false
-        default: ""
-        type: string
-      prediction_id:
-        description: "PreMerge Guard prediction ID for feedback loop"
-        required: true
-        type: string
-      pr_number:
-        description: "Pull request number (used to safely check out fork PR refs)"
-        required: false
-        default: ""
-        type: string
-      pr_sha:
-        description: "Pull request head commit SHA to test"
-        required: false
-        default: ""
-        type: string
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'https://pre-merge-guard.onrender.com' }}
 
 jobs:
-  execute-routed-tests:
+  # Job 1: Score the PR & localize crash lines BEFORE running build/tests
+  risk-gate:
+    name: 1. PreMerge Risk Gate
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      routing_tier: ${{ steps.predict.outputs.routing_tier }}
+      recommended_tests: ${{ steps.predict.outputs.recommended_tests }}
+      prediction_id: ${{ steps.predict.outputs.prediction_id }}
+      risk_pct: ${{ steps.predict.outputs.risk_pct }}
 
     steps:
-      - name: Checkout predicted PR commit
+      - name: Checkout repository history for diff
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Switch to PR head commit (supports fork PRs)
-        if: inputs.pr_number != '' || inputs.pr_sha != ''
+      - name: Score PR & localize crash hotspots (<30 ms)
+        id: predict
+        env:
+          CI_PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
         run: |
-          if [ -n "${{ inputs.pr_number }}" ]; then
-            git fetch origin "refs/pull/${{ inputs.pr_number }}/head:pr-head" && git checkout pr-head
-          elif [ -n "${{ inputs.pr_sha }}" ]; then
-            git checkout "${{ inputs.pr_sha }}"
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+
+          DIFF=$(git diff -U3 "$BASE" "$HEAD" | head -c 60000 | jq -Rs .)
+          FILES=$(git diff --name-only "$BASE" "$HEAD" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          ADD=$(git diff --numstat "$BASE" "$HEAD" | awk '$1 ~ /^[0-9]+$/ {s+=$1} END {print s+0}')
+          DEL=$(git diff --numstat "$BASE" "$HEAD" | awk '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}')
+
+          PAYLOAD=$(jq -n \
+            --arg repo "${{ github.repository }}" \
+            --arg branch "${{ github.head_ref }}" \
+            --arg author "${{ github.actor }}" \
+            --arg sha "$HEAD" \
+            --argjson files "$FILES" \
+            --argjson adds "$ADD" \
+            --argjson dels "$DEL" \
+            --argjson diff "$DIFF" \
+            '{repo_slug:$repo, branch:$branch, author:$author, commit_sha:$sha, files_changed:$files, lines_added:$adds, lines_deleted:$dels, diff:$diff}')
+
+          if [ -z "$CI_PREDICTOR_API_KEY" ]; then
+            echo "::warning::CI_PREDICTOR_API_KEY secret is not set — defaulting to STANDARD full test suite."
+            echo "routing_tier=STANDARD" >> "$GITHUB_OUTPUT"
+            echo "recommended_tests=" >> "$GITHUB_OUTPUT"
+            echo "prediction_id=" >> "$GITHUB_OUTPUT"
+            echo "risk_pct=N/A" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          RESP=$(curl -sS --max-time 25 -X POST "${PREDICTOR_URL}/predict" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ${CI_PREDICTOR_API_KEY}" \
+            -d "$PAYLOAD" || true)
+
+          TIER=$(echo "$RESP" | jq -r '.routing_tier // "STANDARD"' 2>/dev/null || echo "STANDARD")
+          TESTS=$(echo "$RESP" | jq -r '(.recommended_tests // []) | join(" ")' 2>/dev/null || echo "")
+          PRED_ID=$(echo "$RESP" | jq -r '.prediction_id // ""' 2>/dev/null || echo "")
+          RISK=$(echo "$RESP" | jq -r 'if .risk_score then ((.risk_score * 1000 | round) / 10 | tostring) else "N/A" end' 2>/dev/null || echo "N/A")
+          SAVED=$(echo "$RESP" | jq -r '.estimated_minutes_saved // 0' 2>/dev/null || echo "0")
+
+          echo "routing_tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "recommended_tests=$TESTS" >> "$GITHUB_OUTPUT"
+          echo "prediction_id=$PRED_ID" >> "$GITHUB_OUTPUT"
+          echo "risk_pct=$RISK" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### PreMerge Guard Prediction"
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Routing Tier** | \`$TIER\` |"
+            echo "| **Failure Risk** | \`${RISK}%\` |"
+            echo "| **Est. Minutes Saved** | \`${SAVED} min\` |"
+            echo "| **Prediction ID** | \`${PRED_ID:-unavailable}\` |"
+            echo ""
+            echo "#### Suspected Crash Hotspots"
+            echo "$RESP" | jq -r '(.suspected_hotspots // []) | if length == 0 then "- None flagged" else map("- `\(.file) : L\(.start_line)–L\(.end_line)` — **\(.line_risk_score)/100** (\(.crash_category)): \(.reason)") | join("\n") end' 2>/dev/null || echo "- Unavailable"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Job 2: Execute only the routed test tier (can be skipped on FAST_TRACK)
+  execute-routed-tests:
+    name: 2. Execute Routed Tests (${{ needs.risk-gate.outputs.routing_tier }})
+    needs: risk-gate
+    if: needs.risk-gate.outputs.routing_tier != 'FAST_TRACK' || vars.PREMERGE_SKIP_FAST_TRACK != 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PR commit
+        uses: actions/checkout@v4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Python dependencies (if present)
+      - name: Install dependencies (if present)
         run: |
           python -m pip install --upgrade pip pytest
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          [ -f requirements.txt ] && pip install -r requirements.txt || true
 
       - name: Resolve existing TIA test targets
         id: tia
         run: |
           EXISTING=""
-          for t in ${{ inputs.recommended_tests }}; do
+          for t in ${{ needs.risk-gate.outputs.recommended_tests }}; do
             FILE_PART="${t%%::*}"
-            if [ -e "$FILE_PART" ]; then
-              EXISTING="$EXISTING $t"
-            fi
+            [ -e "$FILE_PART" ] && EXISTING="$EXISTING $t"
           done
           echo "targets=$(echo "$EXISTING" | xargs)" >> "$GITHUB_OUTPUT"
 
       - name: Run FAST_TRACK targeted tests
-        if: inputs.routing_tier == 'FAST_TRACK'
+        if: needs.risk-gate.outputs.routing_tier == 'FAST_TRACK'
         run: |
-          echo "FAST_TRACK selected pre-build — running targeted smoke & impacted tests"
           if [ -n "${{ steps.tia.outputs.targets }}" ]; then
             pytest --exitfirst -q ${{ steps.tia.outputs.targets }} || true
           else
             pytest --exitfirst -q || true
           fi
 
-      - name: Run FAIL_FAST targeted tests first
-        if: inputs.routing_tier == 'FAIL_FAST'
+      - name: Run FAIL_FAST high-risk tests first
+        if: needs.risk-gate.outputs.routing_tier == 'FAIL_FAST'
         run: |
-          echo "FAIL_FAST selected pre-build — running high-risk tests first with --exitfirst"
           if [ -n "${{ steps.tia.outputs.targets }}" ]; then
             pytest --exitfirst -q ${{ steps.tia.outputs.targets }}
           else
@@ -100,30 +145,19 @@ jobs:
           fi
 
       - name: Run STANDARD full test suite
-        if: inputs.routing_tier == 'STANDARD'
+        if: needs.risk-gate.outputs.routing_tier == 'STANDARD'
         run: |
-          echo "STANDARD selected pre-build — running full test suite"
           pytest -v
 
-      - name: Post feedback telemetry & update PR commit status
-        if: always()
+      - name: Post outcome feedback to PreMerge Guard
+        if: always() && needs.risk-gate.outputs.prediction_id != ''
         env:
-          PREDICTOR_URL: ${{ vars.PREDICTOR_URL || 'https://pre-merge-guard.onrender.com' }}
-          PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
+          CI_PREDICTOR_API_KEY: ${{ secrets.CI_PREDICTOR_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ -n "${{ inputs.prediction_id }}" ]; then
-            OUTCOME="PASS"
-            if [ "${{ job.status }}" != "success" ]; then
-              OUTCOME="DETERMINISTIC_FAIL"
-            fi
-            curl -sf -X POST "${PREDICTOR_URL}/feedback" \
-              -H "Content-Type: application/json" \
-              -H "X-API-Key: ${PREDICTOR_API_KEY}" \
-              -d "{
-                \"prediction_id\": \"${{ inputs.prediction_id }}\",
-                \"actual_outcome\": \"$OUTCOME\",
-                \"actual_duration_sec\": 180,
-                \"run_url\": \"$RUN_URL\"
-              }" || true
-          fi
+          OUTCOME="PASS"
+          [ "${{ job.status }}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
+          curl -sf -X POST "${PREDICTOR_URL}/feedback" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ${CI_PREDICTOR_API_KEY}" \
+            -d "{\"prediction_id\":\"${{ needs.risk-gate.outputs.prediction_id }}\",\"actual_outcome\":\"$OUTCOME\",\"run_url\":\"$RUN_URL\"}" || true

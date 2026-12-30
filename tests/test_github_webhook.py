@@ -189,28 +189,37 @@ def test_webhook_skips_fast_track_runner_when_enabled(tmp_path: Path, monkeypatc
     assert body["workflow_dispatch"]["reason"] == "skipped_fast_track_zero_runner"
 
 
-def test_generated_and_repo_workflow_use_workflow_dispatch(tmp_path: Path, monkeypatch) -> None:
+def test_generated_and_repo_workflow_use_simple_pr_and_optional_webhook(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("TESTING", "1")
     client, _ = _make_client(tmp_path)
     repo = client.post(
         "/api/workspaces/demo-workspace/repos",
         json={"repo_slug": "acme/api-py", "test_runner": "pytest", "run_sync": False},
     ).json()
-    wf = client.get(f"/api/workspaces/demo-workspace/repos/{repo['repo_id']}/workflow").json()["yaml"]
-    assert "workflow_dispatch:" in wf
-    assert "inputs.routing_tier" in wf
-    assert "POST /predict" not in wf
 
+    # Default generated YAML: simple native 2-job pull_request flow (no webhook/PAT required)
+    wf_pr = client.get(f"/api/workspaces/demo-workspace/repos/{repo['repo_id']}/workflow").json()["yaml"]
+    assert "on:\n  pull_request:" in wf_pr
+    assert "risk-gate:" in wf_pr
+    assert "needs: risk-gate" in wf_pr
+    assert "https://pre-merge-guard.onrender.com" in wf_pr
+    assert "run_url" in wf_pr
+
+    # Advanced optional YAML: zero-runner workflow_dispatch mode
+    wf_wh = client.get(f"/api/workspaces/demo-workspace/repos/{repo['repo_id']}/workflow?mode=webhook").json()["yaml"]
+    assert "workflow_dispatch:" in wf_wh
+    assert "inputs.routing_tier" in wf_wh
+    assert "refs/pull/" in wf_wh
+    assert "run_url" in wf_wh
+    assert "https://pre-merge-guard.onrender.com" in wf_wh
+
+    # Repo's own workflow matches the simple native 2-job pull_request flow
     repo_wf = Path(".github/workflows/pre_merge_gate.yml").read_text(encoding="utf-8")
-    assert "workflow_dispatch:" in repo_wf
-    assert "inputs.routing_tier" in repo_wf
-    assert "refs/pull/" in repo_wf
-    assert "run_url" in repo_wf
-    assert "POST /predict" not in repo_wf
-    assert "refs/pull/" in wf
-    assert "run_url" in wf
-    assert "https://pre-merge-guard.onrender.com" in wf
+    assert "on:\n  pull_request:" in repo_wf
+    assert "risk-gate:" in repo_wf
+    assert "needs: risk-gate" in repo_wf
     assert "https://pre-merge-guard.onrender.com" in repo_wf
+    assert "GITHUB_STEP_SUMMARY" in repo_wf
 
 
 def test_webhook_returns_422_without_pat_and_does_not_mark_active(tmp_path: Path, monkeypatch) -> None:
