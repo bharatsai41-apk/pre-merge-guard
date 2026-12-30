@@ -80,15 +80,19 @@ def test_webhook_scores_pr_before_runner_and_dispatches_ci(tmp_path: Path, monke
     monkeypatch.delenv("PREMERGE_SKIP_FAST_TRACK_DISPATCH", raising=False)
 
     client, store = _make_client(tmp_path)
+    user_pat = "ghp_user_generated_private_token_12345"
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_never_be_used_from_env")
     store.create_connected_repo(
         tenant_id="demo-workspace",
         repo_slug="acme/payments-api",
         test_runner="pytest",
+        github_token=user_pat,
     )
 
     calls: list[str] = []
 
-    def _fake_fetch(repo_slug: str, pr_number: int):
+    def _fake_fetch(repo_slug: str, pr_number: int, github_token: str | None = None):
+        assert github_token == user_pat, "Webhook must use repo's user-generated PAT, never env GITHUB_TOKEN"
         calls.append(f"fetch:{repo_slug}#{pr_number}")
         return {
             "files_changed": ["src/auth/tokens.py"],
@@ -105,10 +109,12 @@ def test_webhook_scores_pr_before_runner_and_dispatches_ci(tmp_path: Path, monke
         }
 
     def _fake_status(**kw):
+        assert kw["github_token"] == user_pat
         calls.append(f"status:{kw['state']}")
         return {"posted": True, "status_code": 201}
 
     def _fake_dispatch(**kw):
+        assert kw["github_token"] == user_pat
         calls.append(f"dispatch:{kw['inputs']['routing_tier']}")
         return {"dispatched": True, "status_code": 204}
 
@@ -154,7 +160,7 @@ def test_webhook_skips_fast_track_runner_when_enabled(tmp_path: Path, monkeypatc
     monkeypatch.setattr(
         api_mod,
         "fetch_pr_files_from_github",
-        lambda repo_slug, pr_number: {
+        lambda repo_slug, pr_number, github_token=None: {
             "files_changed": ["README.md"],
             "lines_added": 2,
             "lines_deleted": 1,

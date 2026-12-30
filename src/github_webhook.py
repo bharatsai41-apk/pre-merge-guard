@@ -16,7 +16,7 @@ from typing import Any
 
 import requests
 
-from src.dataset_fetcher import GITHUB_API_BASE, _github_headers
+from src.dataset_fetcher import GITHUB_API_BASE, _github_headers, normalize_github_token
 
 logger = logging.getLogger("abh26.webhook")
 
@@ -60,7 +60,7 @@ def fetch_pr_files_from_github(
     """
     slug = repo_slug.strip().strip("/")
     url = f"{GITHUB_API_BASE}/repos/{slug}/pulls/{int(pr_number)}/files"
-    headers = _github_headers(github_token=github_token)
+    headers = _github_headers(github_token=github_token, allow_env_fallback=False)
 
     resp = requests.get(url, headers=headers, params={"per_page": 100}, timeout=timeout)
     resp.raise_for_status()
@@ -120,10 +120,10 @@ def post_github_commit_status(
     github_token: str | None = None,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    """Post a commit status check (``premerge-guard/risk-gate``) onto the PR head SHA."""
-    token = (os.getenv("GITHUB_TOKEN", "") if github_token is None else github_token).strip()
+    """Post a commit status check (``premerge-guard/risk-gate``) onto the PR head SHA using the repo's user PAT."""
+    token = normalize_github_token(github_token)
     if not token:
-        return {"posted": False, "reason": "no_github_token"}
+        return {"posted": False, "reason": "no_user_pat"}
     if not sha:
         return {"posted": False, "reason": "missing_sha"}
 
@@ -136,7 +136,12 @@ def post_github_commit_status(
     if target_url:
         payload["target_url"] = target_url
     try:
-        resp = requests.post(url, headers=_github_headers(github_token=token), json=payload, timeout=timeout)
+        resp = requests.post(
+            url,
+            headers=_github_headers(github_token=token, allow_env_fallback=False),
+            json=payload,
+            timeout=timeout,
+        )
         return {"posted": resp.status_code < 300, "status_code": resp.status_code}
     except requests.RequestException as exc:
         logger.warning("Failed to post commit status for %s@%s: %s", repo_slug, sha[:8], exc)
@@ -151,10 +156,10 @@ def dispatch_ci_workflow(
     github_token: str | None = None,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    """Trigger the downstream GitHub Actions build ONLY after prediction completes."""
-    token = (os.getenv("GITHUB_TOKEN", "") if github_token is None else github_token).strip()
+    """Trigger the downstream GitHub Actions build ONLY after prediction completes using the repo's user PAT."""
+    token = normalize_github_token(github_token)
     if not token:
-        return {"dispatched": False, "reason": "no_github_token"}
+        return {"dispatched": False, "reason": "no_user_pat"}
     if not ref:
         return {"dispatched": False, "reason": "missing_ref"}
 
@@ -164,7 +169,12 @@ def dispatch_ci_workflow(
     )
     payload = {"ref": ref, "inputs": inputs}
     try:
-        resp = requests.post(url, headers=_github_headers(github_token=token), json=payload, timeout=timeout)
+        resp = requests.post(
+            url,
+            headers=_github_headers(github_token=token, allow_env_fallback=False),
+            json=payload,
+            timeout=timeout,
+        )
         return {"dispatched": resp.status_code in (200, 201, 204), "status_code": resp.status_code}
     except requests.RequestException as exc:
         logger.warning("Failed to dispatch workflow %s for %s@%s: %s", workflow_file, repo_slug, ref, exc)

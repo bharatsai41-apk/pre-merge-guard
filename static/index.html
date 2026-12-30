@@ -167,9 +167,14 @@
               </div>
             </div>
 
-            <div id="githubTokenWrap" style="display:none;margin-top:12px;">
-              <label class="field-label" for="newRepoToken">GitHub Personal Access Token (optional, for private repos or higher rate limits)</label>
-              <input id="newRepoToken" type="password" class="input mono" placeholder="github_pat_..." autocomplete="off" />
+            <div id="githubTokenWrap" style="display:block;margin-top:12px;">
+              <label class="field-label" for="newRepoToken">Your GitHub Personal Access Token (PAT — required for private repos, encrypted per repo; never uses server env vars)</label>
+              <input id="newRepoToken" type="password" class="input mono" placeholder="ghp_... or github_pat_..." autocomplete="new-password" />
+              <div style="font-size:11.5px;color:var(--text-muted);margin-top:5px;line-height:1.45;">
+                Generate in <strong>GitHub → Settings → Developer settings → Personal access tokens</strong>.
+                Classic: enable <code>repo</code> scope · Fine-grained: select this repo with
+                <code>Metadata: Read</code>, <code>Contents: Read</code>, <code>Pull requests: Read</code>, <code>Actions: Read</code>, <code>Commit statuses: Write</code>.
+              </div>
             </div>
 
             <div id="repoErrorBanner" class="alert-danger" role="alert" aria-live="assertive">
@@ -192,6 +197,7 @@
                   <tr>
                     <th>Repository</th>
                     <th>Runner</th>
+                    <th>Auth</th>
                     <th>Sync Status</th>
                     <th>Builds Seeded</th>
                     <th>Webhook</th>

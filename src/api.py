@@ -39,7 +39,13 @@ from src.config import (
     THRESHOLDS_PATH,
     TRAINING_LOG_PATH,
 )
-from src.dataset_fetcher import GitHubVerificationError, fetch_github_repo_runs, verify_github_repo
+from src.dataset_fetcher import (
+    GitHubVerificationError,
+    fetch_github_repo_runs,
+    normalize_github_token,
+    normalize_repo_slug,
+    verify_github_repo,
+)
 from src.features import LeakFreeFeatureState, compute_single_pr_features
 from src.github_webhook import (
     dispatch_ci_workflow,
@@ -312,10 +318,10 @@ class CreateApiKeyRequest(BaseModel):
 
 
 class ConnectRepoRequest(BaseModel):
-    repo_slug: str = Field(..., min_length=3, max_length=120)
+    repo_slug: str = Field(..., min_length=3, max_length=256)
     test_runner: str = Field(default="pytest")
     run_sync: bool = Field(default=True)
-    github_token: str | None = Field(default=None, max_length=256)
+    github_token: str | None = Field(default=None, max_length=512)
 
 
 class PredictRequest(BaseModel):
@@ -447,8 +453,9 @@ def connect_repository(
     if runtime.store.get_workspace(tenant_id) is None:
         raise HTTPException(status_code=404, detail=f"Workspace '{tenant_id}' not found")
 
-    slug = payload.repo_slug.strip().strip("/")
-    token = (payload.github_token or "").strip() or None
+    slug = normalize_repo_slug(payload.repo_slug)
+    # Strictly use user-supplied PAT (never fall back to any server GITHUB_TOKEN env var)
+    token = normalize_github_token(payload.github_token) or None
 
     # Strict pre-flight GitHub verification (never persist non-existent/unreachable repos)
     try:
@@ -465,19 +472,22 @@ def connect_repository(
             tenant_id=tenant_id,
             repo_slug=canonical_slug,
             test_runner=payload.test_runner,
+            github_token=token,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # If user re-synced an existing private repo without re-typing their PAT, reuse the repo's saved user PAT
+    sync_token = token or runtime.store.get_repo_github_token(tenant_id, repo_rec["repo_id"])
     if payload.run_sync:
         background_tasks.add_task(
             _ingest_repo_history_background,
             tenant_id,
             repo_rec["repo_id"],
             repo_rec["repo_slug"],
-            token,
+            sync_token,
         )
     return repo_rec
 
@@ -694,16 +704,25 @@ async def github_pre_build_webhook(
             },
         )
     tenant_id = str(connected["tenant_id"])
+    # Strictly use the owning repo's encrypted user-generated PAT (never server GITHUB_TOKEN env var)
+    user_pat = runtime.store.get_repo_github_token(tenant_id=tenant_id, repo_id=str(connected["repo_id"]))
 
     try:
-        pr_diff = fetch_pr_files_from_github(repo_slug=repo_slug, pr_number=pr_number)
+        pr_diff = fetch_pr_files_from_github(
+            repo_slug=repo_slug,
+            pr_number=pr_number,
+            github_token=user_pat,
+        )
     except Exception as exc:
         logger.warning("Could not fetch PR #%d files for %s: %s", pr_number, repo_slug, exc)
         return JSONResponse(
             status_code=502,
             content={
                 "error_code": "GITHUB_DIFF_FETCH_FAILED",
-                "message": f"Failed to fetch PR #{pr_number} diffs from GitHub API before build startup.",
+                "message": (
+                    f"Failed to fetch PR #{pr_number} diffs from GitHub API before build startup. "
+                    "For private repos, verify the user-generated PAT saved on this repo is valid."
+                ),
             },
         )
 
@@ -727,6 +746,7 @@ async def github_pre_build_webhook(
         sha=head_sha,
         state=status_state,
         description=format_pr_status_description(prediction),
+        github_token=user_pat,
     )
 
     skip_fast_track = os.getenv("PREMERGE_SKIP_FAST_TRACK_DISPATCH", "0") == "1"
@@ -742,6 +762,7 @@ async def github_pre_build_webhook(
                 "prediction_id": str(prediction["prediction_id"]),
                 "pr_sha": head_sha,
             },
+            github_token=user_pat,
         )
 
     return {

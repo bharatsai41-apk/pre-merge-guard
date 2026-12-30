@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -34,6 +36,71 @@ def generate_api_key() -> str:
     return f"sk_live_{secrets.token_urlsafe(24)}"
 
 
+def _load_or_create_token_key(db_path: Path) -> bytes:
+    """Load a stable 32-byte key for encrypting user-supplied GitHub PATs at rest.
+
+    Never reads ``GITHUB_TOKEN``. Uses ``PREMERGE_TOKEN_KEY`` if explicitly configured,
+    otherwise persists a random key alongside the SQLite database (gitignored).
+    """
+    env_secret = os.getenv("PREMERGE_TOKEN_KEY", "").strip()
+    if env_secret:
+        return hashlib.sha256(env_secret.encode("utf-8")).digest()
+    key_file = db_path.with_suffix(".token_key")
+    if key_file.exists():
+        raw = key_file.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+    new_key = secrets.token_bytes(32)
+    try:
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        key_file.write_bytes(new_key)
+    except OSError as exc:
+        logger.warning("Could not persist token encryption key (%s); using ephemeral key.", exc)
+    return new_key
+
+
+def _xor_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_user_token(raw_token: str, key: bytes) -> str:
+    """Encrypt a user-supplied GitHub PAT using Encrypt-then-MAC (HMAC-SHA256 CTR)."""
+    plaintext = raw_token.encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    enc_key = hmac.new(key, b"enc", hashlib.sha256).digest()
+    mac_key = hmac.new(key, b"mac", hashlib.sha256).digest()
+    ks = _xor_keystream(enc_key, nonce, len(plaintext))
+    ciphertext = bytes(a ^ b for a, b in zip(plaintext, ks))
+    tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+    return "enc:v1:" + base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii")
+
+
+def decrypt_user_token(encoded: str | None, key: bytes) -> str | None:
+    """Decrypt and authenticate a stored user PAT; returns ``None`` if absent or invalid."""
+    if not encoded or not encoded.startswith("enc:v1:"):
+        return None
+    try:
+        blob = base64.urlsafe_b64decode(encoded[len("enc:v1:") :].encode("ascii"))
+        if len(blob) < 48:
+            return None
+        nonce, tag, ciphertext = blob[:16], blob[16:48], blob[48:]
+        enc_key = hmac.new(key, b"enc", hashlib.sha256).digest()
+        mac_key = hmac.new(key, b"mac", hashlib.sha256).digest()
+        expected = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            return None
+        ks = _xor_keystream(enc_key, nonce, len(ciphertext))
+        return bytes(a ^ b for a, b in zip(ciphertext, ks)).decode("utf-8")
+    except Exception:
+        return None
+
+
 class SaaSStore:
     """Multi-tenant store supporting Upstash Redis (via UPSTASH_REDIS_URL) and SQLite fallback."""
 
@@ -49,6 +116,7 @@ class SaaSStore:
         self.redis_url = (redis_url if redis_url is not None else os.getenv("UPSTASH_REDIS_URL", "")).strip()
         self.redis_client: Any = None
         self.backend_mode = "sqlite"
+        self._token_key: bytes = _load_or_create_token_key(self.db_path)
         # Fast in-memory heatmap index: (tenant_id, repo_slug) -> {(file_path, bucket): entry}
         self._heatmap_cache: dict[tuple[str, str], dict[tuple[str, int], dict[str, Any]]] = {}
         # Fast in-memory caches for <30 ms hot-path /predict
@@ -151,6 +219,8 @@ class SaaSStore:
                     sync_status TEXT NOT NULL DEFAULT 'SYNCING',
                     builds_ingested INTEGER NOT NULL DEFAULT 0,
                     webhook_verified INTEGER NOT NULL DEFAULT 0,
+                    github_token_enc TEXT,
+                    has_github_token INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     synced_at TEXT,
                     UNIQUE (tenant_id, repo_slug),
@@ -158,6 +228,12 @@ class SaaSStore:
                 )
                 """
             )
+            # Safe schema migration for pre-existing saas.db files
+            repo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(connected_repos)").fetchall()}
+            if "github_token_enc" not in repo_cols:
+                conn.execute("ALTER TABLE connected_repos ADD COLUMN github_token_enc TEXT")
+            if "has_github_token" not in repo_cols:
+                conn.execute("ALTER TABLE connected_repos ADD COLUMN has_github_token INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS line_heatmaps (
@@ -403,7 +479,9 @@ class SaaSStore:
 
     def _repo_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        d.pop("github_token_enc", None)
         d["webhook_verified"] = bool(d["webhook_verified"])
+        d["has_github_token"] = bool(d.get("has_github_token"))
         return d
 
     def create_connected_repo(
@@ -411,6 +489,7 @@ class SaaSStore:
         tenant_id: str,
         repo_slug: str,
         test_runner: str = "pytest",
+        github_token: str | None = None,
     ) -> dict[str, Any]:
         if self.get_workspace(tenant_id) is None:
             raise KeyError(f"Workspace '{tenant_id}' not found")
@@ -421,18 +500,31 @@ class SaaSStore:
         if "/" not in slug:
             raise ValueError("repo_slug must be formatted as 'owner/repo'")
 
+        clean_token = (github_token or "").strip()
+        token_enc = encrypt_user_token(clean_token, self._token_key) if clean_token else None
         now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
             existing = conn.execute(
-                "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_slug = ?",
+                "SELECT * FROM connected_repos WHERE tenant_id = ? AND lower(repo_slug) = lower(?)",
                 (tenant_id, slug),
             ).fetchone()
             if existing is not None:
-                # Re-trigger sync on existing repo record cleanly
-                conn.execute(
-                    "UPDATE connected_repos SET test_runner = ?, sync_status = 'SYNCING' WHERE repo_id = ?",
-                    (runner, existing["repo_id"]),
-                )
+                # Re-trigger sync on existing repo record cleanly; update encrypted PAT only if provided
+                if token_enc is not None:
+                    conn.execute(
+                        """
+                        UPDATE connected_repos
+                        SET repo_slug = ?, test_runner = ?, sync_status = 'SYNCING',
+                            github_token_enc = ?, has_github_token = 1
+                        WHERE repo_id = ?
+                        """,
+                        (slug, runner, token_enc, existing["repo_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE connected_repos SET repo_slug = ?, test_runner = ?, sync_status = 'SYNCING' WHERE repo_id = ?",
+                        (slug, runner, existing["repo_id"]),
+                    )
                 updated = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (existing["repo_id"],)).fetchone()
                 return self._repo_row_to_dict(updated)
 
@@ -440,13 +532,24 @@ class SaaSStore:
             conn.execute(
                 """
                 INSERT INTO connected_repos
-                    (repo_id, tenant_id, repo_slug, test_runner, sync_status, builds_ingested, webhook_verified, created_at, synced_at)
-                VALUES (?, ?, ?, ?, 'SYNCING', 0, 0, ?, NULL)
+                    (repo_id, tenant_id, repo_slug, test_runner, sync_status, builds_ingested, webhook_verified, github_token_enc, has_github_token, created_at, synced_at)
+                VALUES (?, ?, ?, ?, 'SYNCING', 0, 0, ?, ?, ?, NULL)
                 """,
-                (repo_id, tenant_id, slug, runner, now),
+                (repo_id, tenant_id, slug, runner, token_enc, 1 if token_enc else 0, now),
             )
             created = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (repo_id,)).fetchone()
         return self._repo_row_to_dict(created)
+
+    def get_repo_github_token(self, tenant_id: str, repo_id: str) -> str | None:
+        """Internal helper returning the decrypted user-supplied PAT for a connected repo."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT github_token_enc FROM connected_repos WHERE tenant_id = ? AND repo_id = ?",
+                (tenant_id, repo_id),
+            ).fetchone()
+        if row is None or not row["github_token_enc"]:
+            return None
+        return decrypt_user_token(str(row["github_token_enc"]), self._token_key)
 
     def list_connected_repos(self, tenant_id: str) -> list[dict[str, Any]]:
         if self.get_workspace(tenant_id) is None:

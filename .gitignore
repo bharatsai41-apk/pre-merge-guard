@@ -18,6 +18,7 @@ data/*.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm
+data/*.token_key
 data/_*.csv
 
 # OS & editor artifacts

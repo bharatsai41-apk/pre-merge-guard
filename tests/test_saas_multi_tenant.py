@@ -233,3 +233,127 @@ def test_delete_connected_repo_endpoint(tmp_path: Path, monkeypatch) -> None:
 
     missing = client.delete(f"/api/workspaces/demo-workspace/repos/{repo_id}")
     assert missing.status_code == 404
+
+
+def test_private_repo_uses_user_pat_not_env_and_encrypts_at_rest(tmp_path: Path, monkeypatch) -> None:
+    import requests as req_mod
+    from src.dataset_fetcher import normalize_github_token, normalize_repo_slug
+
+    monkeypatch.delenv("TESTING", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_env_token_must_be_ignored")
+
+    assert normalize_repo_slug("https://github.com/my-org/private-app.git") == "my-org/private-app"
+    assert normalize_github_token('  "Bearer ghp_abc123"  ') == "ghp_abc123"
+
+    seen_auth: list[str | None] = []
+
+    class _OkRepoResp:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {"full_name": "my-org/private-app", "private": True, "default_branch": "main"}
+
+    def _fake_get(url, headers=None, timeout=8.0):
+        seen_auth.append((headers or {}).get("Authorization"))
+        return _OkRepoResp()
+
+    monkeypatch.setattr(req_mod, "get", _fake_get)
+    client, store = _make_isolated_client(tmp_path)
+
+    # First, WITHOUT user PAT, env GITHUB_TOKEN must NOT be sent
+    client.post(
+        "/api/workspaces/demo-workspace/repos",
+        json={"repo_slug": "my-org/private-app", "test_runner": "pytest", "run_sync": False},
+    )
+    assert seen_auth[-1] is None
+
+    # Next, WITH user PAT (including URL + Bearer prefix), exact user PAT is sent and stored encrypted
+    user_pat = "github_pat_11ABCDEFG_user_only"
+    resp = client.post(
+        "/api/workspaces/demo-workspace/repos",
+        json={
+            "repo_slug": "https://github.com/my-org/private-app.git",
+            "test_runner": "pytest",
+            "run_sync": False,
+            "github_token": f"Bearer {user_pat}",
+        },
+    )
+    assert resp.status_code == 201
+    assert seen_auth[-1] == f"Bearer {user_pat}"
+    body = resp.json()
+    assert body["has_github_token"] is True
+    assert "github_token_enc" not in body
+    assert user_pat not in str(body)
+
+    # Verify stored ciphertext in SQLite does not contain plaintext PAT, and decrypts cleanly
+    conn = sqlite3.connect(str(tmp_path / "test_saas.db"))
+    raw_enc = conn.execute(
+        "SELECT github_token_enc FROM connected_repos WHERE repo_id = ?",
+        (body["repo_id"],),
+    ).fetchone()[0]
+    conn.close()
+    assert raw_enc.startswith("enc:v1:")
+    assert user_pat not in raw_enc
+    assert store.get_repo_github_token("demo-workspace", body["repo_id"]) == user_pat
+
+
+def test_private_repo_pat_diagnostics_on_404_and_invalid_pat(tmp_path: Path, monkeypatch) -> None:
+    import requests as req_mod
+
+    monkeypatch.delenv("TESTING", raising=False)
+    client, _ = _make_isolated_client(tmp_path)
+
+    # Case 1: valid PAT (@alice) cannot see private repo -> clear scope guidance
+    def _fake_valid_pat_404(url, headers=None, timeout=8.0):
+        class _R:
+            headers = {}
+
+            def __init__(self, code, data):
+                self.status_code = code
+                self._data = data
+
+            def json(self):
+                return self._data
+
+        if url.endswith("/user"):
+            return _R(200, {"login": "alice"})
+        return _R(404, {"message": "Not Found"})
+
+    monkeypatch.setattr(req_mod, "get", _fake_valid_pat_404)
+    r1 = client.post(
+        "/api/workspaces/demo-workspace/repos",
+        json={
+            "repo_slug": "alice/secret-repo",
+            "test_runner": "pytest",
+            "run_sync": False,
+            "github_token": "ghp_valid_wrong_scope",
+        },
+    )
+    assert r1.status_code == 404
+    assert r1.json()["error_code"] == "REPO_NOT_FOUND_OR_NO_ACCESS"
+    assert "@alice" in r1.json()["message"]
+
+    # Case 2: invalid/expired PAT (/user -> 401) -> INVALID_PAT
+    def _fake_invalid_pat(url, headers=None, timeout=8.0):
+        class _R:
+            headers = {}
+            status_code = 401 if url.endswith("/user") else 404
+
+            def json(self):
+                return {"message": "Bad credentials"}
+
+        return _R()
+
+    monkeypatch.setattr(req_mod, "get", _fake_invalid_pat)
+    r2 = client.post(
+        "/api/workspaces/demo-workspace/repos",
+        json={
+            "repo_slug": "alice/secret-repo",
+            "test_runner": "pytest",
+            "run_sync": False,
+            "github_token": "ghp_expired_token",
+        },
+    )
+    assert r2.status_code == 401
+    assert r2.json()["error_code"] == "INVALID_PAT"

@@ -40,38 +40,118 @@ class GitHubVerificationError(Exception):
         self.message = str(message)
 
 
-def _github_headers(github_token: str | None = None) -> dict[str, str]:
+def normalize_repo_slug(repo_slug: str) -> str:
+    """Normalize ``owner/repo``, GitHub URLs, or ``.git`` suffixes into ``owner/repo``."""
+    raw = (repo_slug or "").strip()
+    if raw.lower().startswith(("https://github.com/", "http://github.com/")):
+        raw = re.sub(r"^https?://github\.com/", "", raw, flags=re.IGNORECASE)
+    elif raw.lower().startswith("github.com/"):
+        raw = raw[len("github.com/") :]
+    elif raw.lower().startswith("git@github.com:"):
+        raw = raw[len("git@github.com:") :]
+    raw = raw.strip().strip("/")
+    if raw.lower().endswith(".git"):
+        raw = raw[:-4]
+    parts = [p.strip() for p in raw.split("/") if p.strip()]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return raw
+
+
+def normalize_github_token(raw_token: str | None) -> str:
+    """Clean a user-supplied GitHub PAT (strips whitespace, quotes, and Bearer/token prefixes)."""
+    tok = (raw_token or "").strip().strip('"').strip("'").strip()
+    for prefix in ("Bearer ", "bearer ", "token ", "Token "):
+        if tok.startswith(prefix):
+            tok = tok[len(prefix) :].strip()
+    return tok
+
+
+def _github_headers(
+    github_token: str | None = None,
+    *,
+    allow_env_fallback: bool = False,
+) -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "PreMerge-Guard",
     }
-    token = (github_token if github_token is not None else os.getenv("GITHUB_TOKEN", "")).strip()
+    token = normalize_github_token(github_token)
+    if not token and allow_env_fallback:
+        token = normalize_github_token(os.getenv("GITHUB_TOKEN", ""))
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
+def _safe_json_message(resp: Any) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("message"):
+            return str(data["message"])
+    except Exception:
+        pass
+    return ""
+
+
+def _diagnose_pat_failure(headers: dict[str, str], slug: str, timeout: float = 8.0) -> GitHubVerificationError | None:
+    """Probe ``GET /user`` with the user's PAT to explain why a private repo returned 404/401."""
+    try:
+        u_resp = requests.get(f"{GITHUB_API_BASE}/user", headers=headers, timeout=timeout)
+    except requests.RequestException:
+        return None
+    if u_resp.status_code == 401:
+        return GitHubVerificationError(
+            status_code=401,
+            error_code="INVALID_PAT",
+            message=(
+                "Your GitHub Personal Access Token is invalid or expired. "
+                "Generate a new PAT in GitHub Settings → Developer settings → Personal access tokens and try again."
+            ),
+        )
+    if u_resp.status_code == 200:
+        login = ""
+        try:
+            u_data = u_resp.json()
+            if isinstance(u_data, dict):
+                login = str(u_data.get("login") or "").strip()
+        except Exception:
+            login = ""
+        who = f" as @{login}" if login else ""
+        return GitHubVerificationError(
+            status_code=404,
+            error_code="REPO_NOT_FOUND_OR_NO_ACCESS",
+            message=(
+                f"Your PAT is valid (authenticated{who}), but cannot access '{slug}'. "
+                "Check the repository name and grant access in your PAT "
+                "(Classic PAT: enable 'repo' scope; Fine-grained PAT: select this repo with "
+                "Metadata: Read, Contents: Read, Pull requests: Read, Actions: Read, Commit statuses: Write)."
+            ),
+        )
+    return None
+
+
 def verify_github_repo(repo_slug: str, github_token: str | None = None, timeout: float = 8.0) -> dict[str, Any]:
     """Verify a GitHub repository exists and is accessible BEFORE persisting it.
 
+    Strictly uses the **user-supplied** ``github_token`` (never reads ``GITHUB_TOKEN`` from env).
     Bypasses the live HTTP check only when ``os.getenv("TESTING") == "1"``.
-    Raises ``GitHubVerificationError`` with structured HTTP status / error_code / message
-    on 404, 401/403, or network failure.
     """
-    slug = repo_slug.strip().strip("/")
+    slug = normalize_repo_slug(repo_slug)
     if not slug or "/" not in slug or len(slug.split("/")) != 2 or any(not p for p in slug.split("/")):
         raise GitHubVerificationError(
             status_code=400,
             error_code="INVALID_REPO_SLUG",
-            message=f"Repository '{repo_slug}' must be formatted as 'owner/repo'.",
+            message=f"Repository '{repo_slug}' must be formatted as 'owner/repo' (or a github.com/owner/repo URL).",
         )
 
+    token = normalize_github_token(github_token)
     if os.getenv("TESTING") == "1":
-        return {"verified": True, "repo_slug": slug, "bypassed_for_testing": True}
+        return {"verified": True, "repo_slug": slug, "bypassed_for_testing": True, "used_user_pat": bool(token)}
 
     url = f"{GITHUB_API_BASE}/repos/{slug}"
-    headers = _github_headers(github_token=github_token)
+    headers = _github_headers(github_token=token, allow_env_fallback=False)
     try:
         resp = requests.get(url, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
@@ -82,20 +162,63 @@ def verify_github_repo(repo_slug: str, github_token: str | None = None, timeout:
             message="Could not reach GitHub API to verify repository existence.",
         ) from exc
 
+    resp_headers = getattr(resp, "headers", None) or {}
     if resp.status_code == 404:
+        if token:
+            diag = _diagnose_pat_failure(headers=headers, slug=slug, timeout=timeout)
+            if diag is not None:
+                raise diag
+            raise GitHubVerificationError(
+                status_code=404,
+                error_code="REPO_NOT_FOUND_OR_NO_ACCESS",
+                message=(
+                    f"Repository '{slug}' was not found using the provided PAT. "
+                    "Ensure the PAT has access to this repository (Classic: 'repo' scope; Fine-grained: "
+                    "select this repo with Metadata: Read, Contents: Read, Pull requests: Read, Actions: Read)."
+                ),
+            )
         raise GitHubVerificationError(
             status_code=404,
             error_code="REPO_NOT_FOUND",
             message=(
                 f"Repository '{slug}' does not exist on GitHub "
-                "(or is private — add a GitHub Token to connect private repos)."
+                "(or is private — generate a GitHub Personal Access Token and paste it above to connect private repos)."
             ),
         )
-    if resp.status_code in (401, 403):
+    if resp.status_code == 401:
+        raise GitHubVerificationError(
+            status_code=401 if token else 403,
+            error_code="INVALID_PAT" if token else "REPO_ACCESS_DENIED",
+            message=(
+                "GitHub rejected your Personal Access Token (401 Unauthorized). "
+                "Generate a fresh PAT in GitHub Settings → Developer settings → Personal access tokens."
+                if token
+                else "Authentication required. Paste your own GitHub Personal Access Token above."
+            ),
+        )
+    if resp.status_code == 403:
+        sso_hdr = resp_headers.get("X-GitHub-SSO") or resp_headers.get("x-github-sso") or ""
+        gh_msg = _safe_json_message(resp)
+        if sso_hdr or "saml" in gh_msg.lower() or "sso" in gh_msg.lower():
+            raise GitHubVerificationError(
+                status_code=403,
+                error_code="SSO_AUTH_REQUIRED",
+                message=(
+                    f"Organization SAML SSO authorization is required for '{slug}'. "
+                    "Open GitHub → Settings → Developer settings → Personal access tokens, "
+                    "click 'Configure SSO' next to your PAT, and authorize it for the organization."
+                ),
+            )
+        if token and gh_msg:
+            raise GitHubVerificationError(
+                status_code=403,
+                error_code="REPO_ACCESS_DENIED",
+                message=f"GitHub denied access with your PAT: {gh_msg}",
+            )
         raise GitHubVerificationError(
             status_code=403,
             error_code="REPO_ACCESS_DENIED",
-            message="Access denied or GitHub rate limit reached. Provide a valid GitHub Personal Access Token.",
+            message="Access denied or GitHub rate limit reached. Provide a valid user-generated GitHub Personal Access Token.",
         )
     if resp.status_code >= 400:
         raise GitHubVerificationError(
@@ -106,13 +229,14 @@ def verify_github_repo(repo_slug: str, github_token: str | None = None, timeout:
 
     try:
         data = resp.json()
-    except ValueError:
+    except (ValueError, AttributeError, TypeError):
         data = {}
     return {
         "verified": True,
         "repo_slug": str(data.get("full_name") or slug),
         "private": bool(data.get("private", False)),
         "default_branch": str(data.get("default_branch") or "main"),
+        "used_user_pat": bool(token),
     }
 
 
@@ -230,7 +354,7 @@ def fetch_github_repo_runs(
     github_token: str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch real workflow runs + commit diffs from the GitHub Actions REST API."""
-    headers = _github_headers(github_token=github_token)
+    headers = _github_headers(github_token=github_token, allow_env_fallback=False)
     has_token = "Authorization" in headers
     session = requests.Session()
     session.headers.update(headers)
@@ -574,11 +698,12 @@ def fetch_and_save_real_dataset(
         logger.info("Loaded %d rows from local raw dumps in %s", len(local_dump_rows), raw_dir)
         all_records.extend(local_dump_rows)
 
-    # Mode 1: Live GitHub Actions API miner
+    # Mode 1: Live GitHub Actions API miner (CLI script may use GITHUB_TOKEN if explicitly exported)
+    cli_token = os.getenv("GITHUB_TOKEN") or None
     per_repo_limit = max(50, (limit - len(all_records)) // max(len(repos), 1))
     if len(all_records) < limit:
         for repo in repos:
-            repo_rows = fetch_github_repo_runs(repo=repo, limit=per_repo_limit)
+            repo_rows = fetch_github_repo_runs(repo=repo, limit=per_repo_limit, github_token=cli_token)
             logger.info("Fetched %d live GitHub Actions runs for %s", len(repo_rows), repo)
             all_records.extend(repo_rows)
 

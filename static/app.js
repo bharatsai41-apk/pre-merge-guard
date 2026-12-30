@@ -342,6 +342,7 @@ async function loadRepos() {
       <tr>
         <td class="mono" style="font-weight:500;">${escapeHtml(rp.repo_slug)}</td>
         <td><span class="badge badge-zinc mono">${escapeHtml(rp.test_runner)}</span></td>
+        <td>${rp.has_github_token ? '<span class="badge badge-emerald">User PAT</span>' : '<span class="badge badge-zinc">Public</span>'}</td>
         <td>${syncBadge(rp.sync_status)}</td>
         <td class="mono">${rp.builds_ingested}</td>
         <td>${rp.webhook_verified ? '<span class="badge badge-emerald">Verified</span>' : '<span class="badge badge-zinc">Awaiting ping</span>'}</td>
@@ -354,7 +355,7 @@ async function loadRepos() {
           </div>
         </td>
       </tr>
-    `).join("") || `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-muted)">No repositories connected yet.</td></tr>`;
+    `).join("") || `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted)">No repositories connected yet.</td></tr>`;
   } catch (err) {
     console.warn("Repos fetch failed:", err);
   }
@@ -364,14 +365,15 @@ async function connectRepo() {
   const tenant = getTenant();
   const slug = el("newRepoSlug").value.trim();
   const runner = el("newRepoRunner").value;
-  const token = (el("newRepoToken")?.value || "").trim();
+  const rawToken = (el("newRepoToken")?.value || "").trim().replace(/^["']|["']$/g, "");
+  const token = rawToken.replace(/^(Bearer|token)\s+/i, "").trim();
   clearRepoError();
   if (!slug.includes("/")) {
-    showRepoError("INVALID_REPO_SLUG", "Enter a valid GitHub repository slug in 'owner/repo' format.");
+    showRepoError("INVALID_REPO_SLUG", "Enter a valid GitHub repository slug in 'owner/repo' format (or a github.com/owner/repo URL).");
     return;
   }
   el("connectRepoBtn").disabled = true;
-  el("connectRepoBtn").textContent = "Verifying on GitHub...";
+  el("connectRepoBtn").textContent = token ? "Verifying with your PAT..." : "Verifying on GitHub...";
   try {
     const body = { repo_slug: slug, test_runner: runner, run_sync: true };
     if (token) body.github_token = token;
@@ -389,7 +391,9 @@ async function connectRepo() {
       return;
     }
     clearRepoError();
-    showToast(`Verified & connected ${d.repo_slug} (${d.test_runner})`);
+    if (el("newRepoToken")) el("newRepoToken").value = "";
+    const authNote = d.has_github_token ? " · User PAT saved" : "";
+    showToast(`Verified & connected ${d.repo_slug} (${d.test_runner})${authNote}`);
     await loadRepos();
     setTimeout(() => { if (activeView === "repos") loadRepos(); }, 2500);
   } catch (err) {
