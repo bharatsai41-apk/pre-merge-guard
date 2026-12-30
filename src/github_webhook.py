@@ -175,7 +175,13 @@ def dispatch_ci_workflow(
             json=payload,
             timeout=timeout,
         )
-        return {"dispatched": resp.status_code in (200, 201, 204), "status_code": resp.status_code}
+        ok = resp.status_code in (200, 201, 204)
+        out: dict[str, Any] = {"dispatched": ok, "status_code": resp.status_code}
+        if not ok:
+            detail = (getattr(resp, "text", "") or "").strip()[:300]
+            out["error"] = detail or f"GitHub returned HTTP {resp.status_code}"
+            logger.warning("Workflow dispatch rejected (%s) for %s@%s: %s", resp.status_code, repo_slug, ref, out["error"])
+        return out
     except requests.RequestException as exc:
         logger.warning("Failed to dispatch workflow %s for %s@%s: %s", workflow_file, repo_slug, ref, exc)
         return {"dispatched": False, "reason": str(exc)}

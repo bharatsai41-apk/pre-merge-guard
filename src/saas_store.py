@@ -138,6 +138,7 @@ class SaaSStore:
                 self.backend_mode = "sqlite"
 
         self._init_sqlite()
+        self._hydrate_repos_from_redis()
         self._warm_heatmap_cache()
         if seed_demo:
             self.ensure_demo_workspace()
@@ -281,6 +282,65 @@ class SaaSStore:
                 self.redis_client.set(f"apikey:{key_hash}", tenant_id)
             except Exception:
                 pass
+
+    def _sync_repo_to_redis(self, raw_row: sqlite3.Row | dict[str, Any]) -> None:
+        if self.redis_client is None:
+            return
+        try:
+            d = dict(raw_row)
+            self.redis_client.hset("pmg:connected_repos", str(d["repo_id"]), json.dumps(d))
+        except Exception as exc:
+            logger.warning("Failed to sync repo to Redis: %s", exc)
+
+    def _delete_repo_from_redis(self, repo_id: str) -> None:
+        if self.redis_client is None:
+            return
+        try:
+            self.redis_client.hdel("pmg:connected_repos", str(repo_id))
+        except Exception as exc:
+            logger.warning("Failed to delete repo from Redis: %s", exc)
+
+    def _hydrate_repos_from_redis(self) -> None:
+        """Restore persisted connected repositories from Upstash Redis across container restarts."""
+        if self.redis_client is None:
+            return
+        try:
+            all_rows = self.redis_client.hgetall("pmg:connected_repos") or {}
+            if not all_rows:
+                return
+            with self._conn() as conn:
+                for raw_json in all_rows.values():
+                    d = json.loads(raw_json)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO workspaces
+                            (tenant_id, name, tau_low, tau_high, avg_suite_minutes, cost_per_compute_hour, created_at)
+                        VALUES (?, ?, 0.22, 0.32, ?, 1.20, ?)
+                        """,
+                        (d["tenant_id"], d["tenant_id"], AVG_FULL_SUITE_MINUTES, d.get("created_at") or datetime.now(timezone.utc).isoformat()),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO connected_repos
+                            (repo_id, tenant_id, repo_slug, test_runner, sync_status, builds_ingested, webhook_verified, github_token_enc, has_github_token, created_at, synced_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            d["repo_id"],
+                            d["tenant_id"],
+                            d["repo_slug"],
+                            d.get("test_runner", "pytest"),
+                            d.get("sync_status", "READY"),
+                            int(d.get("builds_ingested", 0)),
+                            int(bool(d.get("webhook_verified", 0))),
+                            d.get("github_token_enc"),
+                            int(bool(d.get("has_github_token", 0))),
+                            d.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                            d.get("synced_at"),
+                        ),
+                    )
+        except Exception as exc:
+            logger.warning("Failed to hydrate connected repos from Redis: %s", exc)
 
     def ensure_demo_workspace(self, tau_low: float = 0.22, tau_high: float = 0.32) -> None:
         """Idempotently seed ``demo-workspace``, demo API key, demo connected repo, and starter heatmaps."""
@@ -526,6 +586,7 @@ class SaaSStore:
                         (slug, runner, existing["repo_id"]),
                     )
                 updated = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (existing["repo_id"],)).fetchone()
+                self._sync_repo_to_redis(updated)
                 return self._repo_row_to_dict(updated)
 
             repo_id = f"repo_{uuid.uuid4().hex[:10]}"
@@ -538,6 +599,7 @@ class SaaSStore:
                 (repo_id, tenant_id, slug, runner, token_enc, 1 if token_enc else 0, now),
             )
             created = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (repo_id,)).fetchone()
+        self._sync_repo_to_redis(created)
         return self._repo_row_to_dict(created)
 
     def get_repo_github_token(self, tenant_id: str, repo_id: str) -> str | None:
@@ -602,6 +664,7 @@ class SaaSStore:
                 (tenant_id, repo_id),
             )
         self._verified_repos_cache.discard((str(tenant_id), slug))
+        self._delete_repo_from_redis(repo_id)
         return removed
 
     def update_repo_sync_status(
@@ -628,6 +691,9 @@ class SaaSStore:
                 """,
                 (final_status, int(builds_ingested), now, tenant_id, repo_id),
             )
+            updated = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (repo_id,)).fetchone()
+        if updated is not None:
+            self._sync_repo_to_redis(updated)
 
     def mark_repo_webhook_active(self, tenant_id: str, repo_slug: str) -> bool:
         """Flip ``webhook_verified = True`` and ``sync_status = 'WEBHOOK_ACTIVE'`` on live PR ping."""
@@ -637,6 +703,7 @@ class SaaSStore:
         key = (str(tenant_id), slug)
         if key in self._verified_repos_cache:
             return True
+        updated = None
         with self._conn() as conn:
             cur = conn.execute(
                 """
@@ -647,9 +714,15 @@ class SaaSStore:
                 (tenant_id, slug),
             )
             if cur.rowcount > 0:
+                updated = conn.execute(
+                    "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_slug = ?",
+                    (tenant_id, slug),
+                ).fetchone()
                 self._verified_repos_cache.add(key)
-                return True
-            return False
+        if updated is not None:
+            self._sync_repo_to_redis(updated)
+            return True
+        return False
 
     # === File & Line Failure Heatmaps ===
 

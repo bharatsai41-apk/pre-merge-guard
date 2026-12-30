@@ -172,7 +172,19 @@ function riskColor(score) {
 }
 
 function getTenant() {
-  return (el("activeTenant").value || "demo-workspace").trim();
+  return (el("activeTenant").value || localStorage.getItem("abh26_tenant") || "demo-workspace").trim();
+}
+
+function initTenant() {
+  const input = el("activeTenant");
+  if (!input) return;
+  const saved = localStorage.getItem("abh26_tenant");
+  if (saved) input.value = saved;
+  input.addEventListener("change", () => {
+    const val = input.value.trim() || "demo-workspace";
+    localStorage.setItem("abh26_tenant", val);
+    refreshCurrentView();
+  });
 }
 
 /* API Health */
@@ -335,7 +347,7 @@ function clearRepoError() {
 async function loadRepos() {
   const tenant = getTenant();
   try {
-    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/repos`);
+    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/repos`, { cache: "no-store" });
     if (!r.ok) return;
     const d = await r.json();
     el("reposBody").innerHTML = (d.repos || []).map(rp => `
@@ -432,6 +444,7 @@ async function openWorkflowModal(repoId, repoSlug) {
   if (!r.ok) { showToast(d.detail || "Unable to fetch workflow"); return; }
   activeWorkflowYaml = d.yaml;
   el("yamlModalTitle").textContent = `Workflow Gate · ${repoSlug} (${d.test_runner})`;
+  if (el("webhookSetupUrl")) el("webhookSetupUrl").textContent = `${window.location.origin}/webhooks/github`;
   el("yamlModalContent").textContent = d.yaml;
   el("yamlModal").classList.add("open");
   el("backdrop").classList.add("open");
@@ -622,6 +635,7 @@ async function loadLogs() {
 
 /* Boot */
 initTheme();
+initTenant();
 applyDiffPreset("auth");
 checkHealth();
 loadOverview();

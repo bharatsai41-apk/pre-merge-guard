@@ -395,7 +395,13 @@
           <button class="btn btn-sm" onclick="closeOverlays()">Close</button>
         </div>
       </div>
-      <pre id="yamlModalContent" class="code-block" style="max-height:60vh;overflow-y:auto;"></pre>
+      <div style="font-size:12px;color:var(--text-secondary);background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;line-height:1.5;">
+        <strong>Required setup to trigger this workflow on Pull Requests:</strong><br/>
+        1. Commit this file to the repo’s <strong>default branch</strong> (<code>main</code>/<code>master</code>). On a <strong>fork</strong>, open the <strong>Actions</strong> tab and click <em>“I understand my workflows, go ahead and enable them”</em>.<br/>
+        2. Add a GitHub Webhook (<strong>Pull requests</strong> event) pointing to: <code id="webhookSetupUrl" class="mono"></code><br/>
+        3. Use a user-generated PAT with <strong>Actions: Read and write</strong> (plus Metadata/Contents/Pull requests: Read, Commit statuses: Write), and open PRs targeting the connected repo itself.
+      </div>
+      <pre id="yamlModalContent" class="code-block" style="max-height:52vh;overflow-y:auto;"></pre>
     </div>
   </div>
 

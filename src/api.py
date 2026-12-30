@@ -504,10 +504,13 @@ def delete_repository(tenant_id: str, repo_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/workspaces/{tenant_id}/repos")
-def list_repositories(tenant_id: str) -> dict[str, Any]:
+def list_repositories(tenant_id: str):
     try:
         repos = runtime.store.list_connected_repos(tenant_id=tenant_id)
-        return {"tenant_id": tenant_id, "repos": repos}
+        return JSONResponse(
+            content={"tenant_id": tenant_id, "repos": repos},
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

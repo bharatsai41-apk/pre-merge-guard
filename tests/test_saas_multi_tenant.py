@@ -357,3 +357,42 @@ def test_private_repo_pat_diagnostics_on_404_and_invalid_pat(tmp_path: Path, mon
     )
     assert r2.status_code == 401
     assert r2.json()["error_code"] == "INVALID_PAT"
+
+
+def test_connected_repos_persist_and_hydrate_from_redis_across_restart(tmp_path: Path) -> None:
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.hashes: dict[str, dict[str, str]] = {}
+
+        def hset(self, name: str, key: str, value: str) -> None:
+            self.hashes.setdefault(name, {})[key] = value
+
+        def hdel(self, name: str, key: str) -> None:
+            self.hashes.get(name, {}).pop(key, None)
+
+        def hgetall(self, name: str) -> dict[str, str]:
+            return dict(self.hashes.get(name, {}))
+
+    fake_redis = _FakeRedis()
+    store1 = SaaSStore(db_path=tmp_path / "ephemeral_1.db", redis_url="", seed_demo=True)
+    store1.redis_client = fake_redis
+    created = store1.create_connected_repo(
+        tenant_id="demo-workspace",
+        repo_slug="alice/fork-repo",
+        test_runner="pytest",
+        github_token="github_pat_persist_me",
+    )
+
+    # Simulate container restart with a brand-new empty SQLite database
+    store2 = SaaSStore(db_path=tmp_path / "ephemeral_2.db", redis_url="", seed_demo=True)
+    store2.redis_client = fake_redis
+    store2._hydrate_repos_from_redis()
+    repos = store2.list_connected_repos("demo-workspace")
+    assert any(r["repo_slug"] == "alice/fork-repo" and r["has_github_token"] is True for r in repos)
+
+    # Deleting removes from Redis so it stays deleted after restart
+    store2.delete_connected_repo("demo-workspace", created["repo_id"])
+    store3 = SaaSStore(db_path=tmp_path / "ephemeral_3.db", redis_url="", seed_demo=True)
+    store3.redis_client = fake_redis
+    store3._hydrate_repos_from_redis()
+    assert all(r["repo_slug"] != "alice/fork-repo" for r in store3.list_connected_repos("demo-workspace"))
