@@ -207,3 +207,139 @@ def test_multi_repo_onboarding_and_tailored_workflows(tmp_path: Path, monkeypatc
     go_repo = next(r for r in all_repos if r["repo_slug"] == "acme/service-go")
     assert go_repo["webhook_verified"] is True
     assert go_repo["sync_status"] == "WEBHOOK_ACTIVE"
+
+
+def test_extract_diff_signals_fixes_try_colon_and_csharp_tokens() -> None:
+    from src.dataset_fetcher import extract_diff_signals_from_text
+
+    # Regression: trailing \b after ':' previously broke try:/finally: matching at end-of-line
+    py_diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,4 +1,1 @@\n"
+        "-try:\n"
+        "-    run()\n"
+        "-except Exception:\n"
+        "-    pass\n"
+        "+run()\n"
+    )
+    py_sig = extract_diff_signals_from_text(py_diff)
+    assert py_sig["error_handling_block_delta"] < 0
+
+    # Context lines (starting with space) must NOT inflate concurrency/serialization signals
+    ctx_diff = (
+        "diff --git a/svc.py b/svc.py\n"
+        "--- a/svc.py\n"
+        "+++ b/svc.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " async def existing():\n"
+        "-    x = 1\n"
+        "+    x = 2\n"
+    )
+    ctx_sig = extract_diff_signals_from_text(ctx_diff)
+    assert ctx_sig["concurrency_keyword_delta"] == 0
+
+    # C# async/SemaphoreSlim/JsonSerializer/UPDATE/public API must all be extracted
+    cs_diff = (
+        "diff --git a/Hello.cs b/Hello.cs\n"
+        "--- a/Hello.cs\n"
+        "+++ b/Hello.cs\n"
+        "@@ -1,3 +1,20 @@\n"
+        " using System;\n"
+        "-Console.WriteLine(\"old\");\n"
+        "+public class OrderEvaluator {\n"
+        "+    private readonly ConcurrentDictionary<string, decimal> _balances = new();\n"
+        "+    private readonly SemaphoreSlim _lock = new(1, 1);\n"
+        "+    public async Task<string> ProcessAsync() {\n"
+        "+        await _lock.WaitAsync();\n"
+        "+        try {\n"
+        "+            var q = \"UPDATE accounts SET balance = 1\";\n"
+        "+            return JsonSerializer.Serialize(new { q });\n"
+        "+        } finally { _lock.Release(); }\n"
+        "+    }\n"
+        "+}\n"
+    )
+    cs_sig = extract_diff_signals_from_text(cs_diff)
+    assert cs_sig["concurrency_keyword_delta"] >= 4
+    assert cs_sig["serialization_or_query_diff_flag"] == 1
+    assert cs_sig["public_api_or_schema_touched"] == 1
+    assert cs_sig["error_handling_block_delta"] == 2
+
+
+def test_predict_auto_parses_diff_signals_and_classifies_tiers(tmp_path: Path) -> None:
+    db_file = tmp_path / "classify.db"
+    if not runtime.loaded:
+        runtime.load()
+    runtime.store = SaaSStore(db_path=db_file, redis_url="", seed_demo=False)
+    runtime.store.ensure_demo_workspace(
+        tau_low=float(runtime.thresholds.get("tau_low", 0.21)),
+        tau_high=float(runtime.thresholds.get("tau_high", 0.2569)),
+    )
+    client = TestClient(app)
+
+    docs_diff = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1,2 +1,4 @@\n"
+        " # Demo\n"
+        "+Updated quickstart docs.\n"
+        "+Fixed typo.\n"
+    )
+    hello_cs_diff = (
+        "diff --git a/Hello.cs b/Hello.cs\n"
+        "--- a/Hello.cs\n"
+        "+++ b/Hello.cs\n"
+        "@@ -1,3 +1,52 @@\n"
+        " using System;\n"
+        "-Console.WriteLine(\"PULL REQUEST CHANGES MADE\");\n"
+        "+public class OrderEvaluator {\n"
+        "+    private readonly ConcurrentDictionary<string, decimal> _balances = new();\n"
+        "+    private readonly SemaphoreSlim _lock = new(1, 1);\n"
+        "+    public async Task<string> ProcessOrderJsonAsync(string userId, decimal amount) {\n"
+        "+        await _lock.WaitAsync();\n"
+        "+        try {\n"
+        "+            var q = \"UPDATE accounts SET balance = @b WHERE user_id = @u\";\n"
+        "+            return JsonSerializer.Serialize(new { q, userId, amount });\n"
+        "+        } finally { _lock.Release(); }\n"
+        "+    }\n"
+        "+}\n"
+    )
+    docker_diff = (
+        "diff --git a/Dockerfile b/Dockerfile\n"
+        "--- a/Dockerfile\n"
+        "+++ b/Dockerfile\n"
+        "@@ -1,2 +1,3 @@\n"
+        "-FROM python:3.11-slim\n"
+        "+FROM python:3.13-alpine\n"
+        "+ENV PYTHONUNBUFFERED=1\n"
+        "diff --git a/requirements.txt b/requirements.txt\n"
+        "--- a/requirements.txt\n"
+        "+++ b/requirements.txt\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-fastapi==0.109.2\n"
+        "+fastapi==0.141.1\n"
+        "-pydantic==1.10.12\n"
+        "+pydantic==2.12.5\n"
+    )
+
+    r_docs = client.post(
+        "/predict",
+        json={"repo_slug": "demo/repo", "files_changed": ["README.md"], "lines_added": 2, "lines_deleted": 0, "diff": docs_diff},
+    ).json()
+    r_hello = client.post(
+        "/predict",
+        json={"repo_slug": "demo/repo", "files_changed": ["Hello.cs"], "lines_added": 52, "lines_deleted": 1, "diff": hello_cs_diff},
+    ).json()
+    r_docker = client.post(
+        "/predict",
+        json={"repo_slug": "demo/repo", "files_changed": ["Dockerfile", "requirements.txt"], "lines_added": 4, "lines_deleted": 3, "diff": docker_diff},
+    ).json()
+
+    assert r_docs["routing_tier"] == "FAST_TRACK"
+    assert r_hello["routing_tier"] in {"STANDARD", "FAIL_FAST"}
+    assert r_hello["risk_score"] > r_docs["risk_score"]
+    assert r_hello["suspected_hotspots"][0]["line_risk_score"] >= 45
+    assert r_docker["routing_tier"] in {"STANDARD", "FAIL_FAST"}
+    assert r_docker["risk_score"] > r_docs["risk_score"]

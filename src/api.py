@@ -42,6 +42,7 @@ from src.config import (
 )
 from src.dataset_fetcher import (
     GitHubVerificationError,
+    extract_diff_signals_from_text,
     fetch_github_repo_runs,
     normalize_github_token,
     normalize_repo_slug,
@@ -725,6 +726,24 @@ def _run_prediction(payload: PredictRequest, tenant_id: str, *, mark_webhook: bo
     record["tenant_id"] = tenant_id
     record["repo"] = effective_repo
     record["timestamp"] = now_iso
+
+    # Auto-extract code/env/AST signals from raw unified diff whenever caller did not explicitly override them
+    if payload.diff:
+        diff_signals = extract_diff_signals_from_text(payload.diff)
+        explicit_fields = payload.model_fields_set
+        if not record.get("files_changed") and diff_signals.get("files_changed"):
+            record["files_changed"] = diff_signals["files_changed"]
+        for sig_key in (
+            "concurrency_keyword_delta",
+            "serialization_or_query_diff_flag",
+            "error_handling_block_delta",
+            "public_api_or_schema_touched",
+            "semver_major_jump_count",
+            "build_script_or_compiler_flag_changed",
+            "env_or_config_schema_changed",
+        ):
+            if sig_key not in explicit_fields or record.get(sig_key) is None:
+                record[sig_key] = diff_signals.get(sig_key, record.get(sig_key))
 
     feats = compute_single_pr_features(record, state=runtime.feature_state)
     if payload.feature_overrides:

@@ -23,9 +23,24 @@ logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 
-CONCURRENCY_RE = re.compile(r"\b(async|await|threading|Lock|Semaphore|mutex|asyncio|multiprocessing|Queue)\b")
-SERIALIZATION_RE = re.compile(r"\b(json|pickle|yaml|SELECT|INSERT|UPDATE|DELETE|sqlalchemy|pydantic|schema)\b", re.IGNORECASE)
-ERROR_HANDLE_RE = re.compile(r"\b(try:|except\b|raise\b|finally:|catch\b|throw\b)")
+CONCURRENCY_RE = re.compile(
+    r"\b(async|await|threading|Thread|Lock|RLock|Semaphore|SemaphoreSlim|ConcurrentDictionary|"
+    r"WaitAsync|Monitor|Interlocked|mutex|Mutex|asyncio|multiprocessing|Queue|Promise\.all|sync\.Mutex)\b"
+    r"|\block\s*\("
+)
+SERIALIZATION_RE = re.compile(
+    r"\b(json|JsonSerializer|Serialize|Deserialize|Newtonsoft|pickle|yaml|"
+    r"SELECT|INSERT|UPDATE|DELETE|ALTER\s+TABLE|DROP\s+TABLE|sqlalchemy|pydantic|schema)\b",
+    re.IGNORECASE,
+)
+ERROR_HANDLE_RE = re.compile(r"\b(?:try\s*[:{]|except\b|raise\b|finally\s*[:{]|catch\b|throw\b)")
+PUBLIC_API_RE = re.compile(
+    r"^\s*(?:public\s+(?:static\s+|async\s+)?(?:class|record|interface|struct|enum|Task|override|[A-Za-z0-9_<>\[\]]+\s+[A-Za-z_]\w*\s*\()|"
+    r"export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|const)\b|"
+    r"(?:async\s+)?def\s+[a-zA-Z]\w*\s*\(|"
+    r"class\s+[a-zA-Z]\w*)",
+    re.MULTILINE,
+)
 ENV_CONFIG_RE = re.compile(r"(os\.environ|getenv|\.env|settings|config|DOCKER|ENTRYPOINT|ENV\s+)", re.IGNORECASE)
 MAJOR_SEMVER_RE = re.compile(r"^[+-].*?(==|>=|~=|\^)\s*(\d+)\.", re.MULTILINE)
 
@@ -266,6 +281,60 @@ def verify_github_repo(repo_slug: str, github_token: str | None = None, timeout:
     }
 
 
+def extract_diff_signals_from_text(diff_text: str | None) -> dict[str, Any]:
+    """Parse a raw unified git diff into deterministic ML feature signals (<1 ms).
+
+    Inspects ONLY added (``+``) and removed (``-``) lines (never context lines or file
+    headers) so unmodified surrounding code never inflates risk scores.
+    """
+    if not diff_text or not diff_text.strip():
+        return {
+            "files_changed": [],
+            "concurrency_keyword_delta": 0,
+            "serialization_or_query_diff_flag": 0,
+            "error_handling_block_delta": 0,
+            "public_api_or_schema_touched": 0,
+            "semver_major_jump_count": 0,
+            "build_script_or_compiler_flag_changed": 0,
+            "env_or_config_schema_changed": 0,
+        }
+
+    file_patches: dict[str, list[str]] = {}
+    current_file = ""
+    fallback_old = ""
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4:
+                current_file = parts[3].removeprefix("b/").strip()
+                file_patches.setdefault(current_file, [])
+            continue
+        if line.startswith("--- "):
+            val = line[4:].strip().removeprefix("a/").strip()
+            if val != "/dev/null":
+                fallback_old = val
+            continue
+        if line.startswith("+++ "):
+            val = line[4:].strip().removeprefix("b/").strip()
+            current_file = fallback_old if val == "/dev/null" else val
+            file_patches.setdefault(current_file, [])
+            continue
+        if line.startswith(("+", "-")):
+            file_patches.setdefault(current_file or "unknown", []).append(line)
+
+    files_payload = [
+        {
+            "filename": fname,
+            "additions": sum(1 for ln in lines if ln.startswith("+")),
+            "deletions": sum(1 for ln in lines if ln.startswith("-")),
+            "patch": "\n".join(lines),
+        }
+        for fname, lines in file_patches.items()
+        if fname != "unknown" or lines
+    ]
+    return _extract_patch_signals(files_payload)
+
+
 def _extract_patch_signals(files_payload: list[dict[str, Any]]) -> dict[str, Any]:
     """Derive deterministic code/env diff signals from GitHub commit file patches."""
     files_changed: list[str] = []
@@ -313,6 +382,8 @@ def _extract_patch_signals(files_payload: list[dict[str, Any]]) -> dict[str, Any
         if SERIALIZATION_RE.search(add_text) or SERIALIZATION_RE.search(rem_text):
             serialization_flag = 1
         error_delta += len(ERROR_HANDLE_RE.findall(add_text)) - len(ERROR_HANDLE_RE.findall(rem_text))
+        if PUBLIC_API_RE.search(add_text) or PUBLIC_API_RE.search(rem_text):
+            public_api_touched = 1
         if ENV_CONFIG_RE.search(add_text) or ENV_CONFIG_RE.search(rem_text):
             env_changed = 1
 

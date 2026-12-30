@@ -20,13 +20,17 @@ HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 
 # Risky token rules (compiled once for <5 ms total runtime)
 CONCURRENCY_RE = re.compile(
-    r"\b(async|await|threading|Thread|Lock|RLock|Semaphore|mutex|Mutex|asyncio\.gather|multiprocessing|Queue|Promise\.all|go\s+func|sync\.Mutex)\b"
+    r"\b(async|await|threading|Thread|Lock|RLock|Semaphore|SemaphoreSlim|ConcurrentDictionary|"
+    r"WaitAsync|Monitor|Interlocked|mutex|Mutex|asyncio\.gather|multiprocessing|Queue|Promise\.all|go\s+func|sync\.Mutex)\b"
+    r"|\block\s*\("
 )
 REMOVED_GUARD_RE = re.compile(
-    r"\b(try:|except\b|finally:|catch\b|raise\b|throw\b|if\s+not\s+\w+|assert\b|rescue\b|recover\()"
+    r"\b(?:try\s*[:{]|except\b|finally\s*[:{]|catch\b|raise\b|throw\b|if\s+not\s+\w+|assert\b|rescue\b|recover\()"
 )
 SQL_SCHEMA_RE = re.compile(
-    r"\b(SELECT|INSERT|UPDATE|DELETE|ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+TABLE|MIGRAT|sqlalchemy|alembic|cursor\.execute|prisma|sequelize|json\.loads|pickle\.loads|yaml\.load)\b",
+    r"\b(SELECT|INSERT|UPDATE|DELETE|ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+TABLE|MIGRAT|"
+    r"sqlalchemy|alembic|cursor\.execute|prisma|sequelize|json\.loads|pickle\.loads|yaml\.load|"
+    r"JsonSerializer|Serialize|Deserialize|Newtonsoft)\b",
     re.IGNORECASE,
 )
 SEMVER_JUMP_RE = re.compile(
