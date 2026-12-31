@@ -216,9 +216,9 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str, mode: str
                 "          python -m pip install --upgrade pip pytest\n"
                 "          [ -f requirements.txt ] && pip install -r requirements.txt || true"
             ),
-            "fast": "if [ -n \"$EXISTING\" ]; then pytest -x -q $EXISTING || true; else pytest -x -q || true; fi",
-            "fail_fast": "if [ -n \"$EXISTING\" ]; then pytest -x -q $EXISTING; else pytest -x -q; fi",
-            "full": "pytest -v",
+            "fast": "if [ -n \"$EXISTING\" ]; then pytest -x -q $EXISTING || [ $? -eq 5 ]; else pytest -x -q || [ $? -eq 5 ]; fi",
+            "fail_fast": "if [ -n \"$EXISTING\" ]; then pytest -x -q $EXISTING || [ $? -eq 5 ]; else pytest -x -q || [ $? -eq 5 ]; fi",
+            "full": "pytest -v || [ $? -eq 5 ]",
         },
         "jest": {
             "setup": (
@@ -229,21 +229,21 @@ def _generate_tailored_workflow_yaml(repo_slug: str, test_runner: str, mode: str
                 "        run: |\n"
                 "          if [ -f package-lock.json ]; then npm ci; elif [ -f package.json ]; then npm install; fi"
             ),
-            "fast": "if [ -n \"$EXISTING\" ]; then npx jest --bail --passWithNoTests $EXISTING || true; else npx jest --bail --passWithNoTests || true; fi",
-            "fail_fast": "if [ -n \"$EXISTING\" ]; then npx jest --bail --passWithNoTests $EXISTING; else npx jest --bail --passWithNoTests; fi",
-            "full": "npx jest",
+            "fast": "if [ -f package.json ]; then if [ -n \"$EXISTING\" ]; then npx jest --bail --passWithNoTests $EXISTING; else npx jest --bail --passWithNoTests; fi; else echo 'No package.json found — skipping jest.'; fi",
+            "fail_fast": "if [ -f package.json ]; then if [ -n \"$EXISTING\" ]; then npx jest --bail --passWithNoTests $EXISTING; else npx jest --bail --passWithNoTests; fi; else echo 'No package.json found — skipping jest.'; fi",
+            "full": "if [ -f package.json ]; then npx jest --passWithNoTests; else echo 'No package.json found — skipping jest.'; fi",
         },
         "dotnet": {
             "setup": "      - uses: actions/setup-dotnet@v4\n        with:\n          dotnet-version: '8.0.x'",
-            "fast": "dotnet test --verbosity minimal || true",
-            "fail_fast": "dotnet test --blame-hang-timeout 2m --verbosity normal",
-            "full": "dotnet test",
+            "fast": "if ls *.sln *.csproj **/*.csproj 1>/dev/null 2>&1; then dotnet test --verbosity minimal; else echo 'No .NET project/test file found — skipping dotnet test.'; fi",
+            "fail_fast": "if ls *.sln *.csproj **/*.csproj 1>/dev/null 2>&1; then dotnet test --blame-hang-timeout 2m --verbosity normal; else echo 'No .NET project/test file found — skipping dotnet test.'; fi",
+            "full": "if ls *.sln *.csproj **/*.csproj 1>/dev/null 2>&1; then dotnet test; else echo 'No .NET project/test file found — skipping dotnet test.'; fi",
         },
         "go": {
             "setup": "      - uses: actions/setup-go@v5\n        with:\n          go-version: '1.22'",
-            "fast": "go test -failfast -short ./...",
-            "fail_fast": "go test -failfast -v ./...",
-            "full": "go test ./...",
+            "fast": "if [ -f go.mod ]; then go test -failfast -short ./...; else echo 'No go.mod found — skipping go test.'; fi",
+            "fail_fast": "if [ -f go.mod ]; then go test -failfast -v ./...; else echo 'No go.mod found — skipping go test.'; fi",
+            "full": "if [ -f go.mod ]; then go test ./...; else echo 'No go.mod found — skipping go test.'; fi",
         },
     }
     cfg = runner_cmds.get(test_runner, runner_cmds["pytest"])
@@ -346,12 +346,13 @@ jobs:
 
     return f"""name: PreMerge Guard — PR Risk Gate ({repo_slug})
 
-# Simple 1-step GitHub Actions flow (NO webhook, NO PAT, NO API key needed):
-#   Commit this file to .github/workflows/pre_merge_gate.yml on main/master.
-#   (Optional: set variable PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
+# Single self-contained workflow file (NO webhook, NO PAT, NO API key needed):
+#   Commit ONLY this file to .github/workflows/pre_merge_gate.yml on main/master.
+#   (Optional repo variable: PREMERGE_SKIP_FAST_TRACK=true to skip Job 2 on FAST_TRACK PRs)
 on:
   pull_request:
     branches: [main, master]
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -364,6 +365,7 @@ jobs:
   risk-gate:
     name: 1. PreMerge Risk Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       routing_tier: ${{{{ steps.predict.outputs.routing_tier }}}}
       recommended_tests: ${{{{ steps.predict.outputs.recommended_tests }}}}
@@ -374,44 +376,63 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Score PR & localize crash hotspots (<30 ms)
+      - name: Score PR & localize crash hotspots
         id: predict
         run: |
           BASE="${{{{ github.event.pull_request.base.sha }}}}"
           HEAD="${{{{ github.event.pull_request.head.sha }}}}"
-          DIFF=$(git diff -U3 "$BASE" "$HEAD" | head -c 60000 | jq -Rs .)
-          FILES=$(git diff --name-only "$BASE" "$HEAD" | jq -R -s -c 'split("\\n") | map(select(length > 0))')
-          ADD=$(git diff --numstat "$BASE" "$HEAD" | awk '$1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}')
-          DEL=$(git diff --numstat "$BASE" "$HEAD" | awk '$2 ~ /^[0-9]+$/ {{s+=$2}} END {{print s+0}}')
+          git fetch --no-tags origin "$BASE" "$HEAD" 2>/dev/null || true
+
+          DIFF=$(git diff -U3 "$BASE" "$HEAD" 2>/dev/null | tr -d '\\000' | head -c 60000 | jq -Rs .)
+          FILES=$(git diff --name-only "$BASE" "$HEAD" 2>/dev/null | jq -R -s -c 'split("\\n") | map(select(length > 0))')
+          [ -z "$FILES" ] && FILES='[]'
+          ADD=$(git diff --numstat "$BASE" "$HEAD" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}')
+          DEL=$(git diff --numstat "$BASE" "$HEAD" 2>/dev/null | awk '$2 ~ /^[0-9]+$/ {{s+=$2}} END {{print s+0}}')
           PAYLOAD=$(jq -n \\
             --arg repo "{repo_slug}" \\
             --arg branch "${{{{ github.head_ref }}}}" \\
             --arg author "${{{{ github.actor }}}}" \\
             --arg sha "$HEAD" \\
             --argjson files "$FILES" \\
-            --argjson adds "$ADD" \\
-            --argjson dels "$DEL" \\
-            --argjson diff "$DIFF" \\
+            --argjson adds "${{ADD:-0}}" \\
+            --argjson dels "${{DEL:-0}}" \\
+            --argjson diff "${{DIFF:-\\"\\"}}" \\
             '{{repo_slug:$repo, branch:$branch, author:$author, commit_sha:$sha, files_changed:$files, lines_added:$adds, lines_deleted:$dels, diff:$diff}}')
 
-          RESP=$(curl -sS --max-time 25 -X POST "${{PREDICTOR_URL}}/predict" \\
+          # Retries automatically to handle Render free-tier cold starts
+          RESP=$(curl -sS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 \\
+            -X POST "${{PREDICTOR_URL}}/predict" \\
             -H "Content-Type: application/json" \\
             -d "$PAYLOAD" || true)
+
+          echo "$RESP" | jq . 2>/dev/null || echo "$RESP"
 
           TIER=$(echo "$RESP" | jq -r '.routing_tier // "STANDARD"' 2>/dev/null || echo "STANDARD")
           TESTS=$(echo "$RESP" | jq -r '(.recommended_tests // []) | join(" ")' 2>/dev/null || echo "")
           PRED_ID=$(echo "$RESP" | jq -r '.prediction_id // ""' 2>/dev/null || echo "")
-          RISK=$(echo "$RESP" | jq -r 'if .risk_score then ((.risk_score * 1000 | round) / 10 | tostring) else "N/A" end' 2>/dev/null || echo "N/A")
+          RISK=$(echo "$RESP" | jq -r 'if .risk_score != null then ((.risk_score * 1000 | round) / 10 | tostring) else "N/A" end' 2>/dev/null || echo "N/A")
+          SAVED=$(echo "$RESP" | jq -r '.estimated_minutes_saved // 0' 2>/dev/null || echo "0")
           echo "routing_tier=$TIER" >> "$GITHUB_OUTPUT"
           echo "recommended_tests=$TESTS" >> "$GITHUB_OUTPUT"
           echo "prediction_id=$PRED_ID" >> "$GITHUB_OUTPUT"
-          echo "### PreMerge Guard: $TIER (${{RISK}}% risk)" >> "$GITHUB_STEP_SUMMARY"
+          {{
+            echo "### PreMerge Guard Prediction"
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Routing Tier** | $TIER |"
+            echo "| **Failure Risk** | ${{RISK}}% |"
+            echo "| **Est. Minutes Saved** | ${{SAVED}} min |"
+            echo ""
+            echo "#### Suspected Crash Hotspots"
+            echo "$RESP" | jq -r '(.suspected_hotspots // []) | if length == 0 then "- None flagged" else map("- \\(.file) : L\\(.start_line)–L\\(.end_line) — **\\(.line_risk_score)/100** (\\(.crash_category)): \\(.reason)") | join("\\n") end' 2>/dev/null || echo "- Unavailable"
+          }} >> "$GITHUB_STEP_SUMMARY"
 
   execute-routed-tests:
     name: 2. Execute Routed Tests (${{{{ needs.risk-gate.outputs.routing_tier }}}})
     needs: risk-gate
     if: needs.risk-gate.outputs.routing_tier != 'FAST_TRACK' || vars.PREMERGE_SKIP_FAST_TRACK != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -451,7 +472,8 @@ jobs:
         run: |
           OUTCOME="PASS"
           [ "${{{{ job.status }}}}" != "success" ] && OUTCOME="DETERMINISTIC_FAIL"
-          curl -sf -X POST "${{PREDICTOR_URL}}/feedback" \\
+          curl -sf --retry 3 --retry-delay 5 --max-time 30 \\
+            -X POST "${{PREDICTOR_URL}}/feedback" \\
             -H "Content-Type: application/json" \\
             -d "{{\\"prediction_id\\":\\"${{{{ needs.risk-gate.outputs.prediction_id }}}}\\",\\"actual_outcome\\":\\"$OUTCOME\\",\\"run_url\\":\\"$RUN_URL\\"}}" || true
 """
@@ -710,6 +732,17 @@ def get_repo_workflow(
     }
 
 
+def _infer_runner_from_files(files: list[str]) -> str:
+    exts = {("." + f.rsplit(".", 1)[-1].lower()) for f in files if "." in f}
+    if exts & {".cs", ".csproj", ".sln"}:
+        return "dotnet"
+    if exts & {".go"}:
+        return "go"
+    if exts & {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
+        return "jest"
+    return "pytest"
+
+
 def _run_prediction(payload: PredictRequest, tenant_id: str, *, mark_webhook: bool = True) -> dict[str, Any]:
     """Core <30 ms prediction pipeline shared by ``POST /predict`` and ``POST /webhooks/github``."""
     t0 = time.perf_counter()
@@ -799,12 +832,20 @@ def _run_prediction(payload: PredictRequest, tenant_id: str, *, mark_webhook: bo
         top_k=5,
     )
 
-    # Mark connected repo webhook verified only when caller confirms delivery/ping succeeded
-    webhook_activated = (
-        runtime.store.mark_repo_webhook_active(tenant_id=tenant_id, repo_slug=effective_repo)
-        if mark_webhook
-        else False
-    )
+    # Mark connected repo webhook verified only when caller confirms delivery/ping succeeded.
+    # Also auto-register explicit repo_slug on live PR diff pings so ephemeral restarts self-heal cleanly.
+    if mark_webhook:
+        webhook_activated = runtime.store.mark_repo_webhook_active(tenant_id=tenant_id, repo_slug=effective_repo)
+        if not webhook_activated and "repo_slug" in payload.model_fields_set and payload.diff:
+            inferred_runner = _infer_runner_from_files(record.get("files_changed") or [])
+            ensured = runtime.store.ensure_repo_from_prediction(
+                tenant_id=tenant_id,
+                repo_slug=effective_repo,
+                test_runner=inferred_runner,
+            )
+            webhook_activated = ensured is not None
+    else:
+        webhook_activated = False
 
     prediction_id = f"pred_{uuid.uuid4().hex[:12]}"
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)

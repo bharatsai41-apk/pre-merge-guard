@@ -404,11 +404,38 @@ function writeSavedReposSnapshot(tenant, repos) {
   } catch {}
 }
 
-function prefillMissingRepo(slug, runner) {
+async function restoreMissingRepo(slug, runner) {
+  const tenant = getTenant();
   el("newRepoSlug").value = slug;
   el("newRepoRunner").value = runner || "pytest";
-  el("newRepoSlug").focus();
-  showToast(`Pre-filled ${slug} — click Connect & Sync History`);
+  showToast(`Restoring ${slug}...`);
+  try {
+    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/repos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repo_slug: slug, test_runner: runner || "pytest", run_sync: true }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showRepoError(d.error_code || `HTTP_${r.status}`, d.message || "Enter your PAT above to restore this private repository.");
+      el("newRepoToken")?.focus();
+      return;
+    }
+    showToast(`Restored ${d.repo_slug}`);
+    await loadRepos();
+  } catch {
+    showToast(`Could not restore ${slug}`);
+  }
+}
+
+async function restoreAllMissingRepos(tenant) {
+  const missing = readSavedReposSnapshot(tenant);
+  for (const m of missing) {
+    if (m && m.repo_slug && !m.has_github_token) {
+      await restoreMissingRepo(m.repo_slug, m.test_runner || "pytest");
+    }
+  }
+  await loadRepos();
 }
 
 function dismissMissingReposNotice(tenant) {
@@ -442,15 +469,19 @@ async function loadRepos() {
     if (notice) {
       if (missing.length > 0) {
         const itemsHtml = missing.map(m =>
-          `<button class="btn btn-sm" style="margin:4px 6px 0 0;" onclick="prefillMissingRepo('${escapeHtml(m.repo_slug)}', '${escapeHtml(m.test_runner || "pytest")}')">Restore ${escapeHtml(m.repo_slug)}</button>`
+          `<button class="btn btn-sm btn-primary" style="margin:4px 6px 0 0;" onclick="restoreMissingRepo('${escapeHtml(m.repo_slug)}', '${escapeHtml(m.test_runner || "pytest")}')">Restore ${escapeHtml(m.repo_slug)}</button>`
         ).join("");
+        const restoreAllBtn = missing.length > 1
+          ? `<button class="btn btn-sm" style="margin:4px 6px 0 0;" onclick="restoreAllMissingRepos('${escapeHtml(tenant)}')">Restore All Public</button>`
+          : "";
         const warnText = d.storage_durable === false
-          ? "This server is running on ephemeral SQLite without Redis or persistent <code>/data</code> storage, so a restart/rebuild cleared saved repos."
+          ? "Server is on ephemeral SQLite (restarts wipe saved repos). Set <code>UPSTASH_REDIS_REST_URL</code> + <code>UPSTASH_REDIS_REST_TOKEN</code> on Render for permanent storage."
           : "Previously connected repositories are no longer on the server database (possible restart/rebuild).";
         notice.innerHTML = `
           <div><strong>Saved repo(s) missing after restart:</strong> ${warnText}</div>
           <div style="margin-top:6px;display:flex;flex-wrap:wrap;align-items:center;">
             ${itemsHtml}
+            ${restoreAllBtn}
             <button class="btn btn-sm" style="margin:4px 0 0 0;" onclick="dismissMissingReposNotice('${escapeHtml(tenant)}')">Dismiss</button>
           </div>`;
         notice.style.display = "block";

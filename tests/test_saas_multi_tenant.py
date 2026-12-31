@@ -441,3 +441,59 @@ def test_repos_endpoint_exposes_no_store_and_storage_metadata(tmp_path: Path) ->
     body = resp.json()
     assert "backend_mode" in body
     assert isinstance(body["storage_durable"], bool)
+
+
+def test_predict_auto_registers_repo_and_redis_hydrates_predictions(tmp_path: Path) -> None:
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.hashes: dict[str, dict[str, str]] = {}
+            self.lists: dict[str, list[str]] = {}
+
+        def hset(self, name: str, key: str, value: str) -> None:
+            self.hashes.setdefault(name, {})[key] = value
+
+        def hdel(self, name: str, key: str) -> None:
+            self.hashes.get(name, {}).pop(key, None)
+
+        def hgetall(self, name: str) -> dict[str, str]:
+            return dict(self.hashes.get(name, {}))
+
+        def lpush(self, name: str, value: str) -> None:
+            self.lists.setdefault(name, []).insert(0, value)
+
+        def ltrim(self, name: str, start: int, stop: int) -> None:
+            self.lists[name] = self.lists.get(name, [])[start : stop + 1]
+
+        def lrange(self, name: str, start: int, stop: int) -> list[str]:
+            return self.lists.get(name, [])[start : stop + 1]
+
+    fake_redis = _FakeRedis()
+    client, store1 = _make_isolated_client(tmp_path)
+    store1.redis_client = fake_redis
+
+    # Live single-YAML PR ping auto-registers repo and infers dotnet runner from Hello.cs
+    resp = client.post(
+        "/predict",
+        json={
+            "repo_slug": "org/new-csharp-repo",
+            "branch": "feat/test",
+            "author": "dev",
+            "files_changed": ["Hello.cs"],
+            "lines_added": 10,
+            "lines_deleted": 1,
+            "diff": "diff --git a/Hello.cs b/Hello.cs\n--- a/Hello.cs\n+++ b/Hello.cs\n@@ -1,1 +1,2 @@\n+Console.WriteLine(1);\n",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["webhook_verified"] is True
+
+    # Simulate container restart with a brand-new empty SQLite DB hydrated from Redis
+    store2 = SaaSStore(db_path=tmp_path / "restarted.db", redis_url="", seed_demo=False)
+    store2.redis_client = fake_redis
+    store2._hydrate_repos_from_redis()
+    store2._hydrate_predictions_from_redis()
+    repos = store2.list_connected_repos("demo-workspace")
+    assert any(r["repo_slug"] == "org/new-csharp-repo" and r["test_runner"] == "dotnet" and r["webhook_verified"] is True for r in repos)
+    ov = store2.get_workspace_overview("demo-workspace")
+    assert ov["kpis"]["total_predictions"] == 1
+    assert ov["recent_predictions"][0]["repo_slug"] == "org/new-csharp-repo"

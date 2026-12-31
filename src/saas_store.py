@@ -140,6 +140,10 @@ class _UpstashRestRedisClient:
     def ltrim(self, key: str, start: int, stop: int) -> None:
         self._cmd("LTRIM", key, start, stop)
 
+    def lrange(self, key: str, start: int, stop: int) -> list[str]:
+        raw = self._cmd("LRANGE", key, start, stop)
+        return [str(x) for x in raw] if isinstance(raw, list) else []
+
     def hset(self, name: str, key: str, value: str) -> None:
         self._cmd("HSET", name, key, value)
 
@@ -227,6 +231,7 @@ class SaaSStore:
 
         self._init_sqlite()
         self._hydrate_repos_from_redis()
+        self._hydrate_predictions_from_redis()
         self._warm_heatmap_cache()
         if seed_demo:
             self.ensure_demo_workspace()
@@ -441,6 +446,58 @@ class SaaSStore:
                     )
         except Exception as exc:
             logger.warning("Failed to hydrate connected repos from Redis: %s", exc)
+
+    def _hydrate_predictions_from_redis(self, tenant_id: str = DEMO_TENANT_ID) -> None:
+        """Restore recent prediction logs from Upstash Redis across container restarts."""
+        if self.redis_client is None:
+            return
+        try:
+            items = self.redis_client.lrange(f"preds:{tenant_id}", 0, 199) or []
+            if not items:
+                return
+            with self._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO workspaces
+                        (tenant_id, name, tau_low, tau_high, avg_suite_minutes, cost_per_compute_hour, created_at)
+                    VALUES (?, ?, 0.21, 0.2569, ?, 1.20, ?)
+                    """,
+                    (tenant_id, "Demo Engineering Workspace", AVG_FULL_SUITE_MINUTES, datetime.now(timezone.utc).isoformat()),
+                )
+                for raw in items:
+                    e = json.loads(raw)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO prediction_logs (
+                            prediction_id, tenant_id, repo, branch, author, commit_sha,
+                            routing_tier, outcome_probabilities_json, top_risk_factors_json,
+                            recommended_tests_json, suspected_hotspots_json,
+                            estimated_minutes_saved, latency_ms, actual_outcome, actual_duration_sec,
+                            created_at, feedback_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            e["prediction_id"],
+                            e.get("tenant_id", tenant_id),
+                            e.get("repo", e.get("repo_slug", "unknown")),
+                            e.get("branch", "main"),
+                            e.get("author", "unknown"),
+                            e.get("commit_sha", "head"),
+                            e.get("routing_tier", "STANDARD"),
+                            json.dumps(e.get("outcome_probabilities", {})),
+                            json.dumps(e.get("top_risk_factors", [])),
+                            json.dumps(e.get("recommended_tests", [])),
+                            json.dumps(e.get("suspected_hotspots", [])),
+                            float(e.get("estimated_minutes_saved", 0.0)),
+                            float(e.get("latency_ms", 0.0)),
+                            e.get("actual_outcome"),
+                            e.get("actual_duration_sec"),
+                            e.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                            e.get("feedback_at"),
+                        ),
+                    )
+        except Exception as exc:
+            logger.warning("Failed to hydrate prediction logs from Redis: %s", exc)
 
     def ensure_demo_workspace(self, tau_low: float = 0.22, tau_high: float = 0.32) -> None:
         """Idempotently seed ``demo-workspace``, demo API key, demo connected repo, and starter heatmaps."""
@@ -815,13 +872,13 @@ class SaaSStore:
                 """
                 UPDATE connected_repos
                 SET webhook_verified = 1, sync_status = 'WEBHOOK_ACTIVE'
-                WHERE tenant_id = ? AND repo_slug = ?
+                WHERE tenant_id = ? AND lower(repo_slug) = lower(?)
                 """,
                 (tenant_id, slug),
             )
             if cur.rowcount > 0:
                 updated = conn.execute(
-                    "SELECT * FROM connected_repos WHERE tenant_id = ? AND repo_slug = ?",
+                    "SELECT * FROM connected_repos WHERE tenant_id = ? AND lower(repo_slug) = lower(?)",
                     (tenant_id, slug),
                 ).fetchone()
                 self._verified_repos_cache.add(key)
@@ -829,6 +886,52 @@ class SaaSStore:
             self._sync_repo_to_redis(updated)
             return True
         return False
+
+    def ensure_repo_from_prediction(
+        self,
+        tenant_id: str,
+        repo_slug: str,
+        test_runner: str = "pytest",
+    ) -> dict[str, Any] | None:
+        """Auto-register a repository on live PR prediction ping so ephemeral DB resets self-heal."""
+        slug = repo_slug.strip().strip("/")
+        if not slug or "/" not in slug:
+            return None
+        runner = test_runner.lower().strip()
+        if runner not in VALID_TEST_RUNNERS:
+            runner = "pytest"
+        now = datetime.now(timezone.utc).isoformat()
+        row = None
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT * FROM connected_repos WHERE tenant_id = ? AND lower(repo_slug) = lower(?)",
+                (tenant_id, slug),
+            ).fetchone()
+            if existing is not None:
+                if not existing["webhook_verified"] or existing["sync_status"] != "WEBHOOK_ACTIVE":
+                    conn.execute(
+                        "UPDATE connected_repos SET webhook_verified = 1, sync_status = 'WEBHOOK_ACTIVE' WHERE repo_id = ?",
+                        (existing["repo_id"],),
+                    )
+                    row = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (existing["repo_id"],)).fetchone()
+                else:
+                    return self._repo_row_to_dict(existing)
+            else:
+                repo_id = f"repo_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO connected_repos
+                        (repo_id, tenant_id, repo_slug, test_runner, sync_status, builds_ingested, webhook_verified, github_token_enc, has_github_token, created_at, synced_at)
+                    VALUES (?, ?, ?, ?, 'WEBHOOK_ACTIVE', 0, 1, NULL, 0, ?, ?)
+                    """,
+                    (repo_id, tenant_id, slug, runner, now, now),
+                )
+                row = conn.execute("SELECT * FROM connected_repos WHERE repo_id = ?", (repo_id,)).fetchone()
+        if row is not None:
+            self._verified_repos_cache.add((str(tenant_id), str(row["repo_slug"])))
+            self._sync_repo_to_redis(row)
+            return self._repo_row_to_dict(row)
+        return None
 
     # === File & Line Failure Heatmaps ===
 

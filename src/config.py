@@ -18,16 +18,16 @@ REAL_GITHUB_CSV_PATH = DATA_DIR / "real_github_builds.csv"
 
 
 def _resolve_default_db_path() -> Path:
-    """Prefer explicit PREMERGE_DB_PATH or writable /data volume (HF Spaces persistent storage)."""
+    """Prefer explicit PREMERGE_DB_PATH or writable persistent volume (/data or /var/data)."""
     explicit = os.getenv("PREMERGE_DB_PATH", "").strip()
     if explicit:
         return Path(explicit)
-    persistent_dir = Path("/data")
-    try:
-        if persistent_dir.is_dir() and os.access(persistent_dir, os.W_OK):
-            return persistent_dir / "saas.db"
-    except OSError:
-        pass
+    for persistent_dir in (Path("/data"), Path("/var/data")):
+        try:
+            if persistent_dir.is_dir() and os.access(persistent_dir, os.W_OK):
+                return persistent_dir / "saas.db"
+        except OSError:
+            continue
     return DATA_DIR / "saas.db"
 
 
