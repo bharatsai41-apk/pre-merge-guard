@@ -241,13 +241,52 @@ async function checkHealth() {
   }
 }
 
+function repoFilterKey(tenant) {
+  return `abh26_repo_filter_${tenant}`;
+}
+
+function getSavedRepoFilter(tenant) {
+  try {
+    return localStorage.getItem(repoFilterKey(tenant)) || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function saveRepoFilter(tenant, slug) {
+  try {
+    if (slug) localStorage.setItem(repoFilterKey(tenant), slug);
+    else localStorage.removeItem(repoFilterKey(tenant));
+  } catch (_) {}
+}
+
+function onRepoFilterChange() {
+  const tenant = getTenant();
+  const sel = el("repoFilter");
+  saveRepoFilter(tenant, sel ? sel.value : "");
+  loadOverview();
+}
+
+function viewRepoHistory(repoSlug) {
+  const tenant = getTenant();
+  saveRepoFilter(tenant, repoSlug);
+  const sel = el("repoFilter");
+  if (sel) sel.value = repoSlug;
+  switchView("overview");
+}
+
 /* View 1: Overview */
 async function loadOverview() {
   const tenant = getTenant();
-  const filterSlug = el("repoFilter") ? el("repoFilter").value : "";
-  const qs = filterSlug ? `?repo_slug=${encodeURIComponent(filterSlug)}` : "";
+  const sel = el("repoFilter");
+  const filterSlug = sel ? (sel.value || getSavedRepoFilter(tenant)) : getSavedRepoFilter(tenant);
+  if (sel && sel.value !== filterSlug && [...sel.options].some(o => o.value === filterSlug)) {
+    sel.value = filterSlug;
+  }
+  const params = new URLSearchParams({ limit: "500" });
+  if (filterSlug) params.set("repo_slug", filterSlug);
   try {
-    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/overview${qs}`);
+    const r = await fetch(`/api/workspaces/${encodeURIComponent(tenant)}/overview?${params.toString()}`);
     if (!r.ok) return;
     const d = await r.json();
     latestPredictions = d.recent_predictions || [];
@@ -258,14 +297,30 @@ async function loadOverview() {
     animateNumber("kpiLatency", d.kpis.avg_latency_ms, " ms", 2);
     el("backendBadge").textContent = d.backend_mode;
 
-    // Populate repo filter dropdown preserving selection
-    const sel = el("repoFilter");
+    // Populate repo filter dropdown from connected repos + all repos with permanent history
     if (sel) {
       const repos = d.connected_repos || [];
+      const seen = new Set();
+      const allSlugs = [];
+      for (const rp of repos) {
+        if (rp.repo_slug && !seen.has(rp.repo_slug)) {
+          seen.add(rp.repo_slug);
+          allSlugs.push(rp.repo_slug);
+        }
+      }
+      for (const slug of (d.history_repos || [])) {
+        if (slug && !seen.has(slug)) {
+          seen.add(slug);
+          allSlugs.push(slug);
+        }
+      }
       const opts = ['<option value="">All repositories</option>']
-        .concat(repos.map(rp => `<option value="${escapeHtml(rp.repo_slug)}">${escapeHtml(rp.repo_slug)}</option>`));
+        .concat(allSlugs.map(slug => `<option value="${escapeHtml(slug)}">${escapeHtml(slug)}</option>`));
       sel.innerHTML = opts.join("");
-      sel.value = filterSlug;
+      sel.value = seen.has(filterSlug) ? filterSlug : "";
+      if (filterSlug && !seen.has(filterSlug)) {
+        saveRepoFilter(tenant, "");
+      }
     }
 
     // Sync policy sliders
@@ -497,10 +552,11 @@ async function loadRepos() {
         <td><span class="badge badge-zinc mono">${escapeHtml(rp.test_runner)}</span></td>
         <td>${rp.has_github_token ? '<span class="badge badge-emerald">User PAT</span>' : '<span class="badge badge-zinc">Public</span>'}</td>
         <td>${syncBadge(rp.sync_status)}</td>
-        <td class="mono">${rp.builds_ingested}</td>
+        <td class="mono">${rp.builds_ingested}<div style="font-size:10.5px;color:var(--text-muted)">${rp.prediction_count || 0} saved</div></td>
         <td>${rp.webhook_verified ? '<span class="badge badge-emerald">Verified</span>' : '<span class="badge badge-zinc">Awaiting ping</span>'}</td>
         <td>
           <div class="repo-actions">
+            <button class="btn btn-sm" onclick="viewRepoHistory('${escapeHtml(rp.repo_slug)}')">History</button>
             <button class="btn btn-sm" onclick="openWorkflowModal('${escapeHtml(rp.repo_id)}', '${escapeHtml(rp.repo_slug)}')">View / Copy YAML</button>
             <button class="btn btn-sm btn-danger-ghost" aria-label="Delete ${escapeHtml(rp.repo_slug)}" title="Remove repository" onclick="deleteRepo('${escapeHtml(rp.repo_id)}', '${escapeHtml(rp.repo_slug)}')">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>

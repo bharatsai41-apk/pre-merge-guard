@@ -597,7 +597,7 @@ def create_workspace(payload: CreateWorkspaceRequest) -> dict[str, Any]:
 @app.get("/api/workspaces/{tenant_id}/overview")
 def get_workspace_overview(
     tenant_id: str,
-    limit: int = Query(default=30, ge=1, le=200),
+    limit: int = Query(default=30, ge=1, le=5000),
     repo_slug: str | None = Query(default=None),
 ) -> dict[str, Any]:
     try:

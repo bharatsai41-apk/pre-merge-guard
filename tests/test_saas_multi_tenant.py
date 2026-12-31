@@ -497,3 +497,100 @@ def test_predict_auto_registers_repo_and_redis_hydrates_predictions(tmp_path: Pa
     ov = store2.get_workspace_overview("demo-workspace")
     assert ov["kpis"]["total_predictions"] == 1
     assert ov["recent_predictions"][0]["repo_slug"] == "org/new-csharp-repo"
+
+
+def test_permanent_per_repo_history_unlimited_redis_feedback_and_delete(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TESTING", "1")
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.kv: dict[str, str] = {}
+            self.hashes: dict[str, dict[str, str]] = {}
+            self.lists: dict[str, list[str]] = {}
+
+        def get(self, k: str):
+            return self.kv.get(k)
+
+        def set(self, k: str, v: str) -> None:
+            self.kv[k] = v
+
+        def hset(self, name: str, key: str, value: str) -> None:
+            self.hashes.setdefault(name, {})[key] = value
+
+        def hdel(self, name: str, key: str) -> None:
+            self.hashes.get(name, {}).pop(key, None)
+
+        def hgetall(self, name: str) -> dict[str, str]:
+            return dict(self.hashes.get(name, {}))
+
+        def lpush(self, name: str, value: str) -> None:
+            self.lists.setdefault(name, []).insert(0, value)
+
+        def ltrim(self, name: str, start: int, stop: int) -> None:
+            self.lists[name] = self.lists.get(name, [])[start : stop + 1]
+
+        def lrange(self, name: str, start: int, stop: int) -> list[str]:
+            return self.lists.get(name, [])[start : stop + 1]
+
+    fake_redis = _FakeRedis()
+    store1 = SaaSStore(db_path=tmp_path / "perm1.db", redis_url="", seed_demo=True)
+    store1.redis_client = fake_redis
+
+    # Log 205 predictions for a repo (> old 200-item Redis cap)
+    repo_rec = store1.create_connected_repo(DEMO_TENANT_ID, "org/permanent-repo", test_runner="pytest")
+    first_pid = "pred_perm_000"
+    for i in range(205):
+        store1.log_prediction(
+            {
+                "prediction_id": f"pred_perm_{i:03d}",
+                "tenant_id": DEMO_TENANT_ID,
+                "repo": "org/permanent-repo",
+                "branch": f"feat/b-{i}",
+                "author": "alice",
+                "commit_sha": f"sha{i:03d}",
+                "routing_tier": "FAST_TRACK" if i % 2 == 0 else "FAIL_FAST",
+                "outcome_probabilities": {"PASS": 0.8, "DETERMINISTIC_FAIL": 0.1, "ENV_DRIFT_FAIL": 0.05, "FLAKY_FAIL": 0.05},
+                "top_risk_factors": [],
+                "recommended_tests": [],
+                "suspected_hotspots": [],
+                "estimated_minutes_saved": 10.0,
+                "latency_ms": 4.2,
+                "created_at": f"2026-12-30T00:{i // 60:02d}:{i % 60:02d}+00:00",
+            }
+        )
+
+    # Record feedback + heatmap reinforcement on the oldest entry
+    store1.record_feedback(
+        tenant_id=DEMO_TENANT_ID,
+        prediction_id=first_pid,
+        actual_outcome="DETERMINISTIC_FAIL",
+        actual_duration_sec=145.0,
+        failed_file="src/app.py",
+        failed_line=42,
+    )
+
+    # Per-repo count appears on connected repos list
+    repos_before = store1.list_connected_repos(DEMO_TENANT_ID)
+    target = next(r for r in repos_before if r["repo_id"] == repo_rec["repo_id"])
+    assert target["prediction_count"] == 205
+
+    # Deleting the connected repo preserves its permanent prediction history
+    store1.delete_connected_repo(DEMO_TENANT_ID, repo_rec["repo_id"])
+
+    # Simulate fresh container restart hydrated purely from Redis
+    store2 = SaaSStore(db_path=tmp_path / "perm2.db", redis_url="", seed_demo=False)
+    store2.redis_client = fake_redis
+    store2._hydrate_repos_from_redis()
+    store2._hydrate_predictions_from_redis(DEMO_TENANT_ID)
+
+    ov = store2.get_workspace_overview(DEMO_TENANT_ID, limit=500, repo_slug="org/permanent-repo")
+    assert ov["kpis"]["total_predictions"] == 205
+    assert ov["kpis"]["feedback_count"] == 1
+    assert "org/permanent-repo" in ov["history_repos"]
+    oldest = next(p for p in ov["recent_predictions"] if p["prediction_id"] == first_pid)
+    assert oldest["actual_outcome"] == "DETERMINISTIC_FAIL"
+    assert oldest["actual_duration_sec"] == 145.0
+    # Reinforced heatmap also survived restart
+    hm = store2.get_line_heatmap_for_repo(DEMO_TENANT_ID, "org/permanent-repo")
+    assert hm[("src/app.py", 25)]["fail_count"] == 1
+

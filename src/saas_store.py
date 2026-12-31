@@ -186,6 +186,7 @@ class SaaSStore:
         # Fast in-memory caches for <30 ms hot-path /predict
         self._verified_repos_cache: set[tuple[str, str]] = set()
         self._workspace_cache: dict[str, dict[str, Any]] = {}
+        self._hydrated_pred_tenants: set[str] = set()
 
         # Prefer Upstash REST if configured, or if UPSTASH_REDIS_URL was pasted as https://
         if self.redis_rest_url and self.redis_rest_token:
@@ -447,14 +448,95 @@ class SaaSStore:
         except Exception as exc:
             logger.warning("Failed to hydrate connected repos from Redis: %s", exc)
 
-    def _hydrate_predictions_from_redis(self, tenant_id: str = DEMO_TENANT_ID) -> None:
-        """Restore recent prediction logs from Upstash Redis across container restarts."""
+    def _prediction_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
+        hotspots_raw = r["suspected_hotspots_json"] if "suspected_hotspots_json" in r.keys() else "[]"
+        return {
+            "prediction_id": r["prediction_id"],
+            "tenant_id": r["tenant_id"],
+            "repo": r["repo"],
+            "repo_slug": r["repo"],
+            "branch": r["branch"],
+            "author": r["author"],
+            "commit_sha": r["commit_sha"],
+            "routing_tier": r["routing_tier"],
+            "outcome_probabilities": json.loads(r["outcome_probabilities_json"] or "{}"),
+            "top_risk_factors": json.loads(r["top_risk_factors_json"] or "[]"),
+            "recommended_tests": json.loads(r["recommended_tests_json"] or "[]"),
+            "suspected_hotspots": json.loads(hotspots_raw or "[]"),
+            "estimated_minutes_saved": float(r["estimated_minutes_saved"] or 0.0),
+            "latency_ms": float(r["latency_ms"] or 0.0),
+            "actual_outcome": r["actual_outcome"],
+            "actual_duration_sec": r["actual_duration_sec"],
+            "created_at": r["created_at"],
+            "feedback_at": r["feedback_at"],
+        }
+
+    def _sync_prediction_to_redis(self, entry: dict[str, Any]) -> None:
+        """Persist a single prediction permanently in a Redis hash (no 200-item truncation)."""
         if self.redis_client is None:
             return
         try:
-            items = self.redis_client.lrange(f"preds:{tenant_id}", 0, 199) or []
-            if not items:
+            tenant_id = str(entry["tenant_id"])
+            pred_id = str(entry["prediction_id"])
+            self.redis_client.hset(f"pmg:predictions:{tenant_id}", pred_id, json.dumps(entry))
+        except Exception as exc:
+            logger.warning("Failed to sync prediction to Redis: %s", exc)
+
+    def _sync_heatmap_to_redis(
+        self,
+        tenant_id: str,
+        repo_slug: str,
+        file_path: str,
+        line_bucket: int,
+        entry: dict[str, Any],
+    ) -> None:
+        """Persist a repo line-heatmap bucket permanently in Redis."""
+        if self.redis_client is None:
+            return
+        try:
+            field = f"{repo_slug}|{file_path}|{int(line_bucket)}"
+            payload = {
+                "tenant_id": tenant_id,
+                "repo_slug": repo_slug,
+                "file_path": file_path,
+                "line_bucket_25": int(line_bucket),
+                **entry,
+            }
+            self.redis_client.hset(f"pmg:line_heatmaps:{tenant_id}", field, json.dumps(payload))
+        except Exception as exc:
+            logger.warning("Failed to sync line heatmap to Redis: %s", exc)
+
+    def _hydrate_predictions_from_redis(self, tenant_id: str = DEMO_TENANT_ID) -> None:
+        """Restore permanent per-repo prediction logs & heatmaps from Upstash Redis across restarts."""
+        if self.redis_client is None:
+            return
+        try:
+            # 1) Unlimited permanent hash (new format)
+            hash_rows = self.redis_client.hgetall(f"pmg:predictions:{tenant_id}") or {}
+            # 2) Legacy capped list (backwards-compatible migration)
+            legacy_items = self.redis_client.lrange(f"preds:{tenant_id}", 0, 199) or []
+
+            entries: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for raw in hash_rows.values():
+                e = json.loads(raw)
+                pid = str(e.get("prediction_id") or "")
+                if pid and pid not in seen_ids:
+                    seen_ids.add(pid)
+                    entries.append(e)
+            for raw in legacy_items:
+                e = json.loads(raw)
+                pid = str(e.get("prediction_id") or "")
+                if pid and pid not in seen_ids:
+                    seen_ids.add(pid)
+                    entries.append(e)
+
+            heatmap_rows = self.redis_client.hgetall(f"pmg:line_heatmaps:{tenant_id}") or {}
+
+            if not entries and not heatmap_rows:
+                self._hydrated_pred_tenants.add(str(tenant_id))
                 return
+
             with self._conn() as conn:
                 conn.execute(
                     """
@@ -462,10 +544,11 @@ class SaaSStore:
                         (tenant_id, name, tau_low, tau_high, avg_suite_minutes, cost_per_compute_hour, created_at)
                     VALUES (?, ?, 0.21, 0.2569, ?, 1.20, ?)
                     """,
-                    (tenant_id, "Demo Engineering Workspace", AVG_FULL_SUITE_MINUTES, datetime.now(timezone.utc).isoformat()),
+                    (tenant_id, tenant_id if tenant_id != DEMO_TENANT_ID else "Demo Engineering Workspace", AVG_FULL_SUITE_MINUTES, datetime.now(timezone.utc).isoformat()),
                 )
-                for raw in items:
-                    e = json.loads(raw)
+                for e in entries:
+                    pid = e["prediction_id"]
+                    t_id = e.get("tenant_id", tenant_id)
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO prediction_logs (
@@ -477,8 +560,8 @@ class SaaSStore:
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            e["prediction_id"],
-                            e.get("tenant_id", tenant_id),
+                            pid,
+                            t_id,
                             e.get("repo", e.get("repo_slug", "unknown")),
                             e.get("branch", "main"),
                             e.get("author", "unknown"),
@@ -496,6 +579,46 @@ class SaaSStore:
                             e.get("feedback_at"),
                         ),
                     )
+                    # Preserve feedback outcomes written remotely after the local row was inserted
+                    if e.get("actual_outcome") is not None:
+                        conn.execute(
+                            """
+                            UPDATE prediction_logs
+                            SET actual_outcome = ?, actual_duration_sec = ?, feedback_at = ?
+                            WHERE prediction_id = ? AND (actual_outcome IS NULL OR COALESCE(feedback_at, '') < ?)
+                            """,
+                            (
+                                e.get("actual_outcome"),
+                                e.get("actual_duration_sec"),
+                                e.get("feedback_at"),
+                                pid,
+                                str(e.get("feedback_at") or ""),
+                            ),
+                        )
+
+                for raw_hm in heatmap_rows.values():
+                    h = json.loads(raw_hm)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO line_heatmaps
+                            (tenant_id, repo_slug, file_path, line_bucket_25, fail_count, pass_count, risk_weight, last_crash_category, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(h.get("tenant_id", tenant_id)),
+                            str(h["repo_slug"]),
+                            str(h["file_path"]),
+                            int(h["line_bucket_25"]),
+                            int(h.get("fail_count", 0)),
+                            int(h.get("pass_count", 0)),
+                            float(h.get("risk_weight", 0.0)),
+                            str(h.get("last_crash_category", "DETERMINISTIC_FAIL")),
+                            str(h.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+                        ),
+                    )
+            if heatmap_rows:
+                self._warm_heatmap_cache()
+            self._hydrated_pred_tenants.add(str(tenant_id))
         except Exception as exc:
             logger.warning("Failed to hydrate prediction logs from Redis: %s", exc)
 
@@ -780,7 +903,19 @@ class SaaSStore:
                 "SELECT * FROM connected_repos WHERE tenant_id = ? ORDER BY created_at DESC",
                 (tenant_id,),
             ).fetchall()
-        return [self._repo_row_to_dict(r) for r in rows]
+            counts = {
+                str(r["repo"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT repo, COUNT(*) as cnt FROM prediction_logs WHERE tenant_id = ? GROUP BY repo",
+                    (tenant_id,),
+                ).fetchall()
+            }
+        result = []
+        for r in rows:
+            d = self._repo_row_to_dict(r)
+            d["prediction_count"] = counts.get(str(d["repo_slug"]), 0)
+            result.append(d)
+        return result
 
     def get_connected_repo(self, tenant_id: str, repo_id: str) -> dict[str, Any] | None:
         if self.redis_client is not None:
@@ -1000,6 +1135,7 @@ class SaaSStore:
             "last_crash_category": cat,
         }
         self._heatmap_cache.setdefault((t_id, slug), {})[(fpath, bkt)] = entry
+        self._sync_heatmap_to_redis(t_id, slug, fpath, bkt, {**entry, "updated_at": now})
         return {"file_path": fpath, "line_bucket_25": bkt, **entry}
 
     # === Prediction Logs & Feedback ===
@@ -1034,12 +1170,12 @@ class SaaSStore:
                     now,
                 ),
             )
-        if self.redis_client is not None:
-            try:
-                self.redis_client.lpush(f"preds:{entry['tenant_id']}", json.dumps(entry))
-                self.redis_client.ltrim(f"preds:{entry['tenant_id']}", 0, 199)
-            except Exception:
-                pass
+        persisted_entry = dict(entry)
+        persisted_entry["created_at"] = now
+        persisted_entry.setdefault("actual_outcome", None)
+        persisted_entry.setdefault("actual_duration_sec", None)
+        persisted_entry.setdefault("feedback_at", None)
+        self._sync_prediction_to_redis(persisted_entry)
 
     def record_feedback(
         self,
@@ -1070,6 +1206,13 @@ class SaaSStore:
             )
             repo_slug = str(row["repo"])
             commit_sha = str(row["commit_sha"] or "")
+            updated_row = conn.execute(
+                "SELECT * FROM prediction_logs WHERE prediction_id = ? AND tenant_id = ?",
+                (prediction_id, tenant_id),
+            ).fetchone()
+
+        if updated_row is not None:
+            self._sync_prediction_to_redis(self._prediction_row_to_dict(updated_row))
 
         heatmap_update = None
         if failed_file and failed_line is not None:
@@ -1098,12 +1241,21 @@ class SaaSStore:
         limit: int = 30,
         repo_slug: str | None = None,
     ) -> dict[str, Any]:
+        if self.redis_client is not None and str(tenant_id) not in self._hydrated_pred_tenants:
+            self._hydrate_predictions_from_redis(tenant_id)
         ws = self.get_workspace(tenant_id)
         if ws is None:
             raise KeyError(f"Workspace '{tenant_id}' not found")
 
         filter_slug = repo_slug.strip().strip("/") if repo_slug else ""
         with self._conn() as conn:
+            history_repos = [
+                str(r["repo"])
+                for r in conn.execute(
+                    "SELECT DISTINCT repo FROM prediction_logs WHERE tenant_id = ? ORDER BY repo ASC",
+                    (tenant_id,),
+                ).fetchall()
+            ]
             if filter_slug:
                 rows = conn.execute(
                     "SELECT * FROM prediction_logs WHERE tenant_id = ? AND repo = ? ORDER BY created_at DESC LIMIT ?",
@@ -1149,35 +1301,14 @@ class SaaSStore:
         hours_saved = total_min_saved / 60.0
         usd_saved = hours_saved * float(ws["cost_per_compute_hour"])
 
-        recent = []
-        for r in rows:
-            hotspots_raw = r["suspected_hotspots_json"] if "suspected_hotspots_json" in r.keys() else "[]"
-            recent.append(
-                {
-                    "prediction_id": r["prediction_id"],
-                    "repo": r["repo"],
-                    "repo_slug": r["repo"],
-                    "branch": r["branch"],
-                    "author": r["author"],
-                    "commit_sha": r["commit_sha"],
-                    "routing_tier": r["routing_tier"],
-                    "outcome_probabilities": json.loads(r["outcome_probabilities_json"]),
-                    "top_risk_factors": json.loads(r["top_risk_factors_json"]),
-                    "recommended_tests": json.loads(r["recommended_tests_json"]),
-                    "suspected_hotspots": json.loads(hotspots_raw or "[]"),
-                    "estimated_minutes_saved": r["estimated_minutes_saved"],
-                    "latency_ms": r["latency_ms"],
-                    "actual_outcome": r["actual_outcome"],
-                    "actual_duration_sec": r["actual_duration_sec"],
-                    "created_at": r["created_at"],
-                }
-            )
+        recent = [self._prediction_row_to_dict(r) for r in rows]
 
         return {
             "workspace": ws,
             "backend_mode": self.backend_mode,
             "api_keys": self.list_api_keys(tenant_id),
             "connected_repos": self.list_connected_repos(tenant_id),
+            "history_repos": history_repos,
             "filter_repo_slug": filter_slug or None,
             "kpis": {
                 "total_predictions": int(agg["total_predictions"] or 0),
